@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build-ios-ipa:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -47,11 +47,14 @@ jobs:
         working-directory: ios/App
         run: |
           set -euo pipefail
+          xcodebuild -version
+          ls -la
           XCODE_FLAGS=(
             -scheme App
             -configuration Release
             -sdk iphoneos
             -destination 'generic/platform=iOS'
+            ARCHS=arm64
             CODE_SIGNING_ALLOWED=NO
             CODE_SIGNING_REQUIRED=NO
             CODE_SIGNING_IDENTITY=""

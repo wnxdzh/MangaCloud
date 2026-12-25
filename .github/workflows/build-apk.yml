@@ -30,7 +30,7 @@ jobs:
 
       - name: Add Capacitor Android platform with native Haptics
         run: |
-          npm install @capacitor/core @capacitor/cli @capacitor/android @capacitor/haptics
+          npm install @capacitor/core@8.7.2 @capacitor/cli@8.7.2 @capacitor/android@8.7.2 @capacitor/haptics@8.0.3
           npx cap add android || true
           npx cap sync android
 

@@ -12,8 +12,8 @@
     "lint": "tsc --noEmit"
   },
   "dependencies": {
-    "@capacitor/core": "^9.2.1",
-    "@capacitor/haptics": "^9.0.0",
+    "@capacitor/core": "^8.7.2",
+    "@capacitor/haptics": "^8.0.3",
     "@google/genai": "^2.4.0",
     "@tailwindcss/vite": "^4.3.3",
     "@types/qrcode": "^1.5.6",

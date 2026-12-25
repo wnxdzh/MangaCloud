@@ -5,9 +5,12 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-ios-ipa:
-    runs-on: macos-14
+    runs-on: macos-26
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -15,7 +18,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
 
       - name: Install dependencies and build web bundle
         run: |
@@ -28,25 +31,51 @@ jobs:
           npx cap add ios || true
           npx cap sync ios
 
+      - name: Configure iOS Info.plist for LAN NAS access & 120Hz ProMotion
+        run: |
+          PLIST="ios/App/App/Info.plist"
+          /usr/libexec/PlistBuddy -c "Delete :NSAppTransportSecurity" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Delete :NSLocalNetworkUsageDescription" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :NSLocalNetworkUsageDescription string '允许漫境连接局域网内的 NAS 服务端与 AList / WebDAV 图库'" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Delete :CADisableMinimumFrameDurationOnPhone" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :CADisableMinimumFrameDurationOnPhone bool true" "$PLIST"
+
       - name: Build unsigned iOS app bundle
         working-directory: ios/App
         run: |
-          xcodebuild \
-            -workspace App.xcworkspace \
-            -scheme App \
-            -configuration Release \
-            -sdk iphoneos \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            BUILD_DIR=build \
+          set -euo pipefail
+          XCODE_FLAGS=(
+            -scheme App
+            -configuration Release
+            -sdk iphoneos
+            -destination 'generic/platform=iOS'
+            CODE_SIGNING_ALLOWED=NO
+            CODE_SIGNING_REQUIRED=NO
+            CODE_SIGNING_IDENTITY=""
+            BUILD_DIR="$(pwd)/build"
             build
+          )
+          if [ -d "App.xcworkspace" ]; then
+            xcodebuild -workspace App.xcworkspace "${XCODE_FLAGS[@]}"
+          else
+            xcodebuild -project App.xcodeproj "${XCODE_FLAGS[@]}"
+          fi
 
       - name: Package IPA for TrollStore / AltStore / SideStore
         working-directory: ios/App
         run: |
+          set -euo pipefail
+          APP_PATH="build/Release-iphoneos/App.app"
+          if [ ! -d "$APP_PATH" ]; then
+            APP_PATH="$(find build -maxdepth 4 -type d -name 'App.app' | head -n 1)"
+          fi
+          test -d "$APP_PATH"
+          rm -rf Payload MangaCloud-iOS-Unsigned.ipa
           mkdir -p Payload
-          cp -r build/Release-iphoneos/App.app Payload/
+          cp -R "$APP_PATH" Payload/
           zip -r MangaCloud-iOS-Unsigned.ipa Payload
 
       - name: Upload iOS IPA artifact

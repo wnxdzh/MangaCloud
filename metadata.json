@@ -1,0 +1,6 @@
+{
+  "name": "漫境 MangaCloud — 云端网盘漫画阅读器",
+  "description": "专为 iPhone 与 Android 打造的苹果美学云端网盘漫画阅读器，直连夸克网盘、百度网盘、阿里云盘、115 与 WebDAV/AList，支持扫码登录、智能日期倒序排序、防风控极速预加载与阅读时多选删除。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

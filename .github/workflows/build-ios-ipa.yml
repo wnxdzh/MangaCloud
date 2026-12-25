@@ -1,0 +1,57 @@
+name: Build iOS IPA (Unsigned)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-ios-ipa:
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install dependencies and build web bundle
+        run: |
+          npm install
+          npm run build
+
+      - name: Add Capacitor iOS platform with Taptic Engine Haptics
+        run: |
+          npm install @capacitor/core @capacitor/cli @capacitor/ios @capacitor/haptics
+          npx cap add ios || true
+          npx cap sync ios
+
+      - name: Build unsigned iOS app bundle
+        working-directory: ios/App
+        run: |
+          xcodebuild \
+            -workspace App.xcworkspace \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            BUILD_DIR=build \
+            build
+
+      - name: Package IPA for TrollStore / AltStore / SideStore
+        working-directory: ios/App
+        run: |
+          mkdir -p Payload
+          cp -r build/Release-iphoneos/App.app Payload/
+          zip -r MangaCloud-iOS-Unsigned.ipa Payload
+
+      - name: Upload iOS IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MangaCloud-iOS-IPA
+          path: ios/App/MangaCloud-iOS-Unsigned.ipa
+          retention-days: 30

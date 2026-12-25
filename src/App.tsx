@@ -20,7 +20,6 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
-  Server,
   Settings,
   ShieldCheck,
   SlidersHorizontal,
@@ -42,20 +41,18 @@ import type {
 import { formatFileSize, sortMangaImages } from './utils/dateSort';
 import { detectImageFormat, triggerHapticImpact, triggerHapticSelection } from './utils/haptics';
 import {
+  clearAllLocalDriveCredentials,
   clearEngineCache,
   deleteCloudImages,
   disconnectDrive,
   fetchDrives,
   fetchLibrary,
-  getBackendUrl,
   initSession,
   isNativeApp,
-  resolveImageUrl,
   restoreDemoImages,
-  setBackendUrl,
-  testBackendConnection,
   updateEngineProfile,
 } from './services/api';
+import { CloudImage } from './components/CloudImage';
 import { ConnectDriveModal } from './components/ConnectDriveModal';
 import { MangaReader } from './components/MangaReader';
 import { MobileDeployPanel } from './components/MobileDeployPanel';
@@ -128,9 +125,6 @@ export default function App() {
   );
 
   const [sessionReady, setSessionReady] = useState(false);
-  const [backendInput, setBackendInput] = useState(() => getBackendUrl());
-  const [backendConnecting, setBackendConnecting] = useState(false);
-  const [backendStatusMsg, setBackendStatusMsg] = useState<string | null>(null);
   const [drives, setDrives] = useState<DriveAccount[]>([]);
   const [activeDriveId, setActiveDriveId] = useState<string>('');
   const [authors, setAuthors] = useState<AuthorFolder[]>([]);
@@ -256,16 +250,7 @@ export default function App() {
     }
   }, [activeDriveId]);
 
-  const connectToSession = useCallback(async () => {
-    setSessionReady(false);
-    setLibraryError(null);
-    const { drives: initialDrives } = await initSession();
-    setDrives(initialDrives);
-    setActiveDriveId(pickPreferredDriveId(initialDrives));
-    setSessionReady(true);
-  }, [pickPreferredDriveId]);
-
-  // Boot ephemeral session
+  // Boot ephemeral / native local session
   useEffect(() => {
     let mounted = true;
     initSession()
@@ -283,92 +268,6 @@ export default function App() {
       mounted = false;
     };
   }, [pickPreferredDriveId]);
-
-  const handleSaveBackendUrl = useCallback(
-    async (e?: React.FormEvent, overrideRaw?: string) => {
-      e?.preventDefault();
-      const targetRaw = overrideRaw !== undefined ? overrideRaw : backendInput;
-      setBackendConnecting(true);
-      setBackendStatusMsg(null);
-      try {
-        const check = await testBackendConnection(targetRaw);
-        if (!check.ok) {
-          setBackendStatusMsg(check.error || '服务端连接失败');
-          return;
-        }
-        const saved = setBackendUrl(targetRaw);
-        setBackendInput(saved);
-        await connectToSession();
-        const modeText = check.allowLanDrives ? '已启用局域网 AList/WebDAV 挂载' : '标准云盘模式';
-        setBackendStatusMsg(`连接成功 · ${modeText}`);
-        showToast('已连接漫境 NAS 服务端');
-      } catch (err) {
-        setBackendStatusMsg(err instanceof Error ? err.message : '服务端连接失败');
-      } finally {
-        setBackendConnecting(false);
-      }
-    },
-    [backendInput, connectToSession, showToast]
-  );
-
-  const renderBackendServerCard = () => (
-    <section className="rounded-3xl bg-white dark:bg-[#1C1C1E] p-5 border border-black/6 dark:border-white/8 space-y-3.5">
-      <div className="flex items-start justify-between gap-3">
-        <div className="flex items-center gap-2.5">
-          <Server className="w-4 h-4 text-[#007AFF] shrink-0" />
-          <div>
-            <h2 className="text-base font-semibold">漫境 NAS 服务端地址</h2>
-            <p className="text-xs text-[#6E6E73] dark:text-[#98989D] mt-0.5">
-              {isNativeApp()
-                ? 'iOS IPA / Android APK 需填写 NAS Docker 后端地址；同域网页访问可留空。'
-                : '自建 Docker 部署时，手机端 App 可填写此服务端地址，网页端留空即可。'}
-            </p>
-          </div>
-        </div>
-        {sessionReady && (
-          <span className="px-2.5 py-1 rounded-full text-[11px] font-medium bg-[#34C759]/12 text-[#34C759] shrink-0">
-            已连接
-          </span>
-        )}
-      </div>
-
-      <form onSubmit={(e) => void handleSaveBackendUrl(e)} className="flex flex-col sm:flex-row gap-2.5">
-        <input
-          type="text"
-          inputMode="url"
-          autoCapitalize="none"
-          autoCorrect="off"
-          value={backendInput}
-          onChange={(e) => setBackendInput(e.target.value)}
-          placeholder="http://192.168.1.100:5030"
-          className="flex-1 min-h-[42px] px-3.5 rounded-2xl bg-[#F5F5F7] dark:bg-[#2C2C2E] text-sm font-mono border border-black/8 dark:border-white/10 focus:border-[#007AFF] focus:outline-none"
-        />
-        <div className="flex items-center gap-2 shrink-0">
-          <button
-            type="submit"
-            disabled={backendConnecting}
-            className="flex-1 sm:flex-none min-h-[42px] px-4 rounded-2xl bg-[#007AFF] text-white text-xs sm:text-sm font-medium hover:bg-[#0066D6] disabled:opacity-60 whitespace-nowrap"
-          >
-            {backendConnecting ? '连接中…' : '测试并连接'}
-          </button>
-          {backendInput && !isNativeApp() && (
-            <button
-              type="button"
-              disabled={backendConnecting}
-              onClick={() => void handleSaveBackendUrl(undefined, '')}
-              className="min-h-[42px] px-3.5 rounded-2xl bg-[#F2F2F7] dark:bg-[#2C2C2E] text-xs font-medium text-[#6E6E73] dark:text-[#AEAEB2] whitespace-nowrap"
-            >
-              用当前域名
-            </button>
-          )}
-        </div>
-      </form>
-
-      {backendStatusMsg && (
-        <p className="text-xs text-[#6E6E73] dark:text-[#AEAEB2] leading-relaxed">{backendStatusMsg}</p>
-      )}
-    </section>
-  );
 
   const refreshLibrary = useCallback(async (driveId: string) => {
     if (!driveId) return;
@@ -689,10 +588,10 @@ export default function App() {
                 {/* Editorial Spotlight Hero: Resume Volume OR Latest New Volume */}
                 {!loadingLibrary && (resumeRecord || spotlightAuthor) && !searchQuery.trim() && (
                   <section className="relative overflow-hidden rounded-[28px] bg-[#1C1C1E] text-white border border-black/8 dark:border-white/10">
-                    <img
-                      src={resolveImageUrl(
+                    <CloudImage
+                      rawSrc={
                         resumeRecord ? resumeRecord.coverUrl : spotlightAuthor!.coverUrl
-                      )}
+                      }
                       alt=""
                       aria-hidden="true"
                       referrerPolicy="no-referrer"
@@ -703,10 +602,10 @@ export default function App() {
                     <div className="relative p-5 sm:p-8 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-6">
                       <div className="flex items-center gap-4 sm:gap-6 min-w-0">
                         <div className="w-24 sm:w-32 aspect-[3/4] rounded-2xl overflow-hidden shadow-2xl ring-1 ring-white/15 shrink-0 bg-[#2C2C2E]">
-                          <img
-                            src={resolveImageUrl(
+                          <CloudImage
+                            rawSrc={
                               resumeRecord ? resumeRecord.coverUrl : spotlightAuthor!.coverUrl
-                            )}
+                            }
                             alt={resumeRecord ? resumeRecord.authorName : spotlightAuthor!.name}
                             referrerPolicy="no-referrer"
                             className="w-full h-full object-cover"
@@ -868,26 +767,15 @@ export default function App() {
                 )}
 
                 {libraryError && (
-                  <div className="space-y-3">
-                    <div className="rounded-2xl bg-[#FF3B30]/10 p-4 text-sm text-[#FF3B30] flex items-center justify-between gap-3">
-                      <span>{libraryError}</span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (!sessionReady) {
-                            void connectToSession().catch((err) =>
-                              setLibraryError(err instanceof Error ? err.message : '服务初始化失败')
-                            );
-                          } else if (activeDriveId) {
-                            void refreshLibrary(activeDriveId);
-                          }
-                        }}
-                        className="px-3 min-h-[36px] rounded-lg bg-[#FF3B30] text-white text-xs font-medium shrink-0"
-                      >
-                        重试
-                      </button>
-                    </div>
-                    {(!sessionReady || isNativeApp()) && renderBackendServerCard()}
+                  <div className="rounded-2xl bg-[#FF3B30]/10 p-4 text-sm text-[#FF3B30] flex items-center justify-between gap-3">
+                    <span>{libraryError}</span>
+                    <button
+                      type="button"
+                      onClick={() => activeDriveId && void refreshLibrary(activeDriveId)}
+                      className="px-3 min-h-[36px] rounded-lg bg-[#FF3B30] text-white text-xs font-medium shrink-0"
+                    >
+                      重试
+                    </button>
                   </div>
                 )}
 
@@ -920,8 +808,8 @@ export default function App() {
                             className="group text-left rounded-2xl overflow-hidden bg-white dark:bg-[#1C1C1E] border border-black/6 dark:border-white/8"
                           >
                             <div className="relative aspect-[3/4] bg-[#E5E5EA] dark:bg-[#2C2C2E] overflow-hidden">
-                              <img
-                                src={resolveImageUrl(img.thumbUrl)}
+                              <CloudImage
+                                rawSrc={img.thumbUrl}
                                 alt={img.fileName}
                                 referrerPolicy="no-referrer"
                                 loading="lazy"
@@ -982,8 +870,8 @@ export default function App() {
                           >
                             <div className="relative aspect-[3/4] rounded-2xl overflow-hidden bg-[#E5E5EA] dark:bg-[#2C2C2E]">
                               {author.coverUrl ? (
-                                <img
-                                  src={resolveImageUrl(author.coverUrl)}
+                                <CloudImage
+                                  rawSrc={author.coverUrl}
                                   alt={author.name}
                                   referrerPolicy="no-referrer"
                                   loading="lazy"
@@ -1058,8 +946,8 @@ export default function App() {
 
                 {/* Apple Books-Style Blurred Author Header */}
                 <section className="relative overflow-hidden rounded-[28px] bg-[#1C1C1E] text-white border border-black/8 dark:border-white/10">
-                  <img
-                    src={resolveImageUrl(selectedAuthor.coverUrl)}
+                  <CloudImage
+                    rawSrc={selectedAuthor.coverUrl}
                     alt=""
                     aria-hidden="true"
                     referrerPolicy="no-referrer"
@@ -1070,8 +958,8 @@ export default function App() {
                   <div className="relative p-5 sm:p-7 flex flex-col sm:flex-row items-start sm:items-end justify-between gap-5">
                     <div className="flex items-center gap-4 sm:gap-5 min-w-0">
                       <div className="w-22 sm:w-28 aspect-[3/4] rounded-2xl overflow-hidden shadow-2xl ring-1 ring-white/15 shrink-0 bg-[#2C2C2E]">
-                        <img
-                          src={resolveImageUrl(selectedAuthor.coverUrl)}
+                        <CloudImage
+                          rawSrc={selectedAuthor.coverUrl}
                           alt={selectedAuthor.name}
                           referrerPolicy="no-referrer"
                           className="w-full h-full object-cover"
@@ -1191,8 +1079,8 @@ export default function App() {
                         >
                           <div className="relative aspect-[3/4] rounded-2xl overflow-hidden bg-[#E5E5EA] dark:bg-[#2C2C2E] shadow-sm">
                             {vol.coverUrl ? (
-                              <img
-                                src={resolveImageUrl(vol.coverUrl)}
+                              <CloudImage
+                                rawSrc={vol.coverUrl}
                                 alt={`${vol.year} 卷封面`}
                                 referrerPolicy="no-referrer"
                                 loading="lazy"
@@ -1247,8 +1135,8 @@ export default function App() {
                         >
                           <div className="w-12 aspect-[3/4] rounded-xl overflow-hidden bg-[#E5E5EA] dark:bg-[#2C2C2E] shrink-0">
                             {vol.coverUrl ? (
-                              <img
-                                src={resolveImageUrl(vol.coverUrl)}
+                              <CloudImage
+                                rawSrc={vol.coverUrl}
                                 alt={`${vol.year} 卷`}
                                 referrerPolicy="no-referrer"
                                 loading="lazy"
@@ -1389,11 +1277,11 @@ export default function App() {
                 阅读体验与防风控引擎
               </h1>
               <p className="mt-1 text-sm text-[#6E6E73] dark:text-[#98989D]">
-                自由配置 NAS 服务端连接、长按震动、翻页模式、防风控并发限速与服务端内存缓存。
+                {isNativeApp()
+                  ? '纯手机直连模式（零 NAS/服务器依赖）· 自由配置震动、翻页与防风控限速。'
+                  : '自由配置长按震动、翻页模式、防风控并发限速与内存缓存。'}
               </p>
             </div>
-
-            {renderBackendServerCard()}
 
             <section className="rounded-3xl bg-white dark:bg-[#1C1C1E] p-5 border border-black/6 dark:border-white/8 space-y-4">
               <div className="flex items-center gap-2.5">
@@ -1529,11 +1417,14 @@ export default function App() {
                 <div className="flex items-center justify-between gap-4 pt-3 border-t border-black/6 dark:border-white/8">
                   <div>
                     <div className="text-sm font-medium">
-                      双通道缩略图代理 + 11 页 iOS 虚拟内存窗口
+                      {isNativeApp()
+                        ? '本机内存图片流缓存 + 11 页虚拟内存窗口'
+                        : '双通道缩略图代理 + 11 页 iOS 虚拟内存窗口'}
                     </div>
                     <div className="text-xs font-mono tabular-nums text-[#6E6E73] dark:text-[#98989D] mt-0.5">
-                      服务端缓存 {telemetry?.cacheEntries ?? 0} 张 ·{' '}
-                      {formatFileSize(telemetry?.cacheBytesUsed ?? 0)} / 64 MB · 零手机存储
+                      内存缓存 {telemetry?.cacheEntries ?? 0} 张 ·{' '}
+                      {formatFileSize(telemetry?.cacheBytesUsed ?? 0)} /{' '}
+                      {formatFileSize(telemetry?.cacheMaxBytes ?? 64 * 1024 * 1024)} · 零手机存储
                     </div>
                   </div>
                   <button
@@ -1541,19 +1432,45 @@ export default function App() {
                     onClick={async () => {
                       const res = await clearEngineCache();
                       setTelemetry(res.telemetry);
-                      showToast('已释放服务端内存图片缓存');
+                      showToast('已释放内存图片缓存');
                     }}
                     className="min-h-[40px] px-3.5 rounded-xl bg-[#F2F2F7] dark:bg-[#2C2C2E] text-xs font-medium hover:opacity-90 whitespace-nowrap"
                   >
                     清空缓存
                   </button>
                 </div>
+
+                {isNativeApp() && drives.some((d) => !d.isDemo) && (
+                  <div className="flex items-center justify-between gap-4 pt-3 border-t border-black/6 dark:border-white/8">
+                    <div>
+                      <div className="text-sm font-medium">清除本机已保存的网盘凭证</div>
+                      <div className="text-xs text-[#6E6E73] dark:text-[#98989D] mt-0.5">
+                        一键注销当前手机中保存的所有网盘连接（保留内置演示库）
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const res = clearAllLocalDriveCredentials();
+                        setDrives(res.drives);
+                        setTelemetry(res.telemetry);
+                        if (res.drives[0]) setActiveDriveId(res.drives[0].id);
+                        showToast('已清除本机保存的网盘凭证');
+                      }}
+                      className="min-h-[40px] px-3.5 rounded-xl bg-[#FF3B30]/12 text-[#FF3B30] text-xs font-medium hover:bg-[#FF3B30]/20 whitespace-nowrap"
+                    >
+                      清除凭证
+                    </button>
+                  </div>
+                )}
               </div>
             </section>
 
-            <div className="sm:max-w-xs">
-              <PWAInstallButton />
-            </div>
+            {!isNativeApp() && (
+              <div className="sm:max-w-xs">
+                <PWAInstallButton />
+              </div>
+            )}
           </div>
         )}
 

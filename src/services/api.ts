@@ -1,3 +1,4 @@
+import { Capacitor } from '@capacitor/core';
 import type {
   AuthorFolder,
   DriveAccount,
@@ -7,100 +8,20 @@ import type {
   QrInitResponse,
   QrPollResponse,
 } from '../types';
+import { nativeDriveHub } from './nativeDriveEngine';
 
-const BACKEND_URL_STORAGE_KEY = 'mangacloud_backend_url_v1';
-
-// Keep ephemeral session token strictly in React/JS runtime memory (never in localStorage)
+// Keep ephemeral web session token strictly in React/JS runtime memory (never in localStorage)
 let sessionToken: string | null = null;
 let inFlightSessionInit: Promise<{ drives: DriveAccount[] }> | null = null;
 
 export function isNativeApp(): boolean {
   if (typeof window === 'undefined') return false;
-  const win = window as Window & {
-    Capacitor?: { isNativePlatform?: () => boolean };
-  };
-  if (win.Capacitor?.isNativePlatform?.()) return true;
+  if (Capacitor.isNativePlatform()) return true;
   const proto = window.location?.protocol;
   return proto === 'capacitor:' || proto === 'ionic:';
 }
 
-export function normalizeBackendUrl(raw: string): string {
-  const trimmed = raw.trim().replace(/\/+$/, '');
-  if (!trimmed) return '';
-  if (/^https?:\/\//i.test(trimmed)) return trimmed;
-  return `http://${trimmed}`;
-}
-
-export function getBackendUrl(): string {
-  if (typeof window === 'undefined') return '';
-  try {
-    return normalizeBackendUrl(localStorage.getItem(BACKEND_URL_STORAGE_KEY) || '');
-  } catch {
-    return '';
-  }
-}
-
-export function setBackendUrl(raw: string): string {
-  const normalized = normalizeBackendUrl(raw);
-  sessionToken = null;
-  if (typeof window !== 'undefined') {
-    try {
-      if (normalized) {
-        localStorage.setItem(BACKEND_URL_STORAGE_KEY, normalized);
-      } else {
-        localStorage.removeItem(BACKEND_URL_STORAGE_KEY);
-      }
-    } catch {
-      // Ignore storage quota / private mode restriction
-    }
-  }
-  return normalized;
-}
-
-export function buildApiUrl(path: string): string {
-  if (/^https?:\/\//i.test(path)) return path;
-  const base = getBackendUrl();
-  return base ? `${base}${path.startsWith('/') ? path : `/${path}`}` : path;
-}
-
-export async function testBackendConnection(
-  rawUrl?: string
-): Promise<{ ok: boolean; allowLanDrives?: boolean; persistDrives?: boolean; error?: string }> {
-  const targetBase = rawUrl !== undefined ? normalizeBackendUrl(rawUrl) : getBackendUrl();
-  const healthUrl = targetBase ? `${targetBase}/api/health` : '/api/health';
-  try {
-    const resp = await fetch(healthUrl, { signal: AbortSignal.timeout(6000) });
-    if (!resp.ok) {
-      return { ok: false, error: `服务端返回 HTTP ${resp.status}` };
-    }
-    const data = (await resp.json().catch(() => null)) as {
-      ok?: boolean;
-      service?: string;
-      allowLanDrives?: boolean;
-      persistDrives?: boolean;
-    } | null;
-    if (!data?.ok || data.service !== 'mangacloud') {
-      return { ok: false, error: '目标地址不是漫境 MangaCloud 服务端' };
-    }
-    return {
-      ok: true,
-      allowLanDrives: data.allowLanDrives,
-      persistDrives: data.persistDrives,
-    };
-  } catch (err) {
-    return {
-      ok: false,
-      error: err instanceof Error ? err.message : '无法连接到漫境服务端，请检查 IP 和端口',
-    };
-  }
-}
-
 async function apiFetch<T>(url: string, init?: RequestInit, allowRetry = true): Promise<T> {
-  const backendBase = getBackendUrl();
-  if (isNativeApp() && !backendBase) {
-    throw new Error('移动端需先填写漫境 NAS 服务端地址（如 http://192.168.1.100:5030）');
-  }
-
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...(init?.headers as Record<string, string> | undefined),
@@ -109,7 +30,7 @@ async function apiFetch<T>(url: string, init?: RequestInit, allowRetry = true): 
     headers.Authorization = `Bearer ${sessionToken}`;
   }
 
-  const resp = await fetch(buildApiUrl(url), { ...init, headers });
+  const resp = await fetch(url, { ...init, headers });
   if (resp.status === 401 && allowRetry && url !== '/api/session') {
     await initSession();
     return apiFetch<T>(url, init, false);
@@ -124,16 +45,40 @@ async function apiFetch<T>(url: string, init?: RequestInit, allowRetry = true): 
 
 export function resolveImageUrl(rawUrl: string): string {
   if (!rawUrl) return '';
-  if (rawUrl.startsWith('/api/proxy/image')) {
-    const proxied = buildApiUrl(rawUrl);
-    if (!sessionToken) return proxied;
-    const sep = proxied.includes('?') ? '&' : '?';
-    return `${proxied}${sep}st=${encodeURIComponent(sessionToken)}`;
+  if (rawUrl.startsWith('mcimg://')) {
+    return nativeDriveHub.getCachedImageUrl(rawUrl) ?? '';
+  }
+  if (rawUrl.startsWith('/api/proxy/image') && sessionToken) {
+    const sep = rawUrl.includes('?') ? '&' : '?';
+    return `${rawUrl}${sep}st=${encodeURIComponent(sessionToken)}`;
   }
   return rawUrl;
 }
 
+/**
+ * Returns immediately if URL is static, web-proxied, or already cached in native RAM.
+ * Returns null if an async native CapacitorHttp download is needed.
+ */
+export function getSyncImageUrl(rawUrl: string): string | null {
+  if (!rawUrl) return '';
+  if (rawUrl.startsWith('mcimg://')) {
+    return nativeDriveHub.getCachedImageUrl(rawUrl);
+  }
+  return resolveImageUrl(rawUrl);
+}
+
+export async function resolveImageUrlAsync(rawUrl: string): Promise<string> {
+  if (!rawUrl) return '';
+  if (rawUrl.startsWith('mcimg://')) {
+    return nativeDriveHub.resolveImageUrlAsync(rawUrl);
+  }
+  return resolveImageUrl(rawUrl);
+}
+
 export async function initSession(): Promise<{ drives: DriveAccount[] }> {
+  if (isNativeApp()) {
+    return nativeDriveHub.initSession();
+  }
   if (inFlightSessionInit) return inFlightSessionInit;
   inFlightSessionInit = (async () => {
     const res = await apiFetch<{ token: string; drives: DriveAccount[] }>(
@@ -152,16 +97,25 @@ export async function initSession(): Promise<{ drives: DriveAccount[] }> {
 }
 
 export async function fetchDrives(): Promise<{ drives: DriveAccount[]; telemetry: EngineTelemetry }> {
+  if (isNativeApp()) {
+    return nativeDriveHub.fetchDrives();
+  }
   return apiFetch('/api/drives');
 }
 
 export async function fetchLibrary(
   driveId: string
 ): Promise<{ authors: AuthorFolder[]; telemetry: EngineTelemetry }> {
+  if (isNativeApp()) {
+    return nativeDriveHub.fetchLibrary(driveId);
+  }
   return apiFetch(`/api/library/${encodeURIComponent(driveId)}`);
 }
 
 export async function initQrLogin(provider: DriveProvider, rootPath: string): Promise<QrInitResponse> {
+  if (isNativeApp()) {
+    return nativeDriveHub.initQrLogin(provider, rootPath);
+  }
   return apiFetch('/api/drives/qr/init', {
     method: 'POST',
     body: JSON.stringify({ provider, rootPath }),
@@ -169,6 +123,9 @@ export async function initQrLogin(provider: DriveProvider, rootPath: string): Pr
 }
 
 export async function pollQrLogin(qrId: string): Promise<QrPollResponse> {
+  if (isNativeApp()) {
+    return nativeDriveHub.pollQrLogin(qrId);
+  }
   return apiFetch(`/api/drives/qr/poll?qrId=${encodeURIComponent(qrId)}`);
 }
 
@@ -183,6 +140,9 @@ export async function connectDriveManual(payload: {
   password?: string;
   rootFolderId?: string;
 }): Promise<{ drive: DriveAccount }> {
+  if (isNativeApp()) {
+    return nativeDriveHub.connectDriveManual(payload);
+  }
   return apiFetch('/api/drives/connect', {
     method: 'POST',
     body: JSON.stringify(payload),
@@ -190,6 +150,10 @@ export async function connectDriveManual(payload: {
 }
 
 export async function disconnectDrive(driveId: string): Promise<void> {
+  if (isNativeApp()) {
+    nativeDriveHub.disconnectDrive(driveId);
+    return;
+  }
   await apiFetch(`/api/drives/${encodeURIComponent(driveId)}`, { method: 'DELETE' });
 }
 
@@ -197,6 +161,9 @@ export async function deleteCloudImages(
   driveId: string,
   targets: Array<{ id: string; fullPath: string; remoteFid?: string }>
 ): Promise<{ deletedIds: string[]; message: string }> {
+  if (isNativeApp()) {
+    return nativeDriveHub.deleteCloudImages(driveId, targets);
+  }
   return apiFetch(`/api/library/${encodeURIComponent(driveId)}/delete`, {
     method: 'POST',
     body: JSON.stringify({ targets }),
@@ -204,6 +171,9 @@ export async function deleteCloudImages(
 }
 
 export async function restoreDemoImages(driveId: string, ids: string[]): Promise<{ restored: number }> {
+  if (isNativeApp()) {
+    return nativeDriveHub.restoreDemoImages(driveId, ids);
+  }
   return apiFetch(`/api/library/${encodeURIComponent(driveId)}/restore`, {
     method: 'POST',
     body: JSON.stringify({ ids }),
@@ -211,6 +181,9 @@ export async function restoreDemoImages(driveId: string, ids: string[]): Promise
 }
 
 export async function updateEngineProfile(profile: ProtectionProfile): Promise<{ telemetry: EngineTelemetry }> {
+  if (isNativeApp()) {
+    return nativeDriveHub.updateEngineProfile(profile);
+  }
   return apiFetch('/api/engine/profile', {
     method: 'POST',
     body: JSON.stringify({ profile }),
@@ -218,5 +191,12 @@ export async function updateEngineProfile(profile: ProtectionProfile): Promise<{
 }
 
 export async function clearEngineCache(): Promise<{ telemetry: EngineTelemetry }> {
+  if (isNativeApp()) {
+    return nativeDriveHub.clearEngineCache();
+  }
   return apiFetch('/api/engine/cache/clear', { method: 'POST' });
+}
+
+export function clearAllLocalDriveCredentials(): { drives: DriveAccount[]; telemetry: EngineTelemetry } {
+  return nativeDriveHub.clearAllSavedCredentials();
 }

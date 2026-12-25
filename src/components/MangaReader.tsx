@@ -39,7 +39,8 @@ import {
   triggerHapticImpact,
   triggerHapticSelection,
 } from '../utils/haptics';
-import { resolveImageUrl } from '../services/api';
+import { resolveImageUrlAsync } from '../services/api';
+import { CloudImage } from './CloudImage';
 
 interface MangaReaderProps {
   title: string;
@@ -415,8 +416,8 @@ export const MangaReader: React.FC<MangaReaderProps> = ({
     for (let offset = 1; offset <= lookAhead; offset++) {
       const candidate = sortedImages[currentIndex + offset];
       if (!candidate) break;
-      const url = resolveImageUrl(candidate.imageUrl);
-      if (url && !preloadedSet.current.has(url)) targets.push(url);
+      const raw = candidate.imageUrl;
+      if (raw && !preloadedSet.current.has(raw)) targets.push(raw);
     }
     if (targets.length === 0) return;
 
@@ -424,23 +425,29 @@ export const MangaReader: React.FC<MangaReaderProps> = ({
     let cursor = 0;
     const worker = async () => {
       while (!cancelled && cursor < targets.length) {
-        const url = targets[cursor++];
-        if (preloadedSet.current.has(url)) continue;
-        preloadedSet.current.add(url);
-        await new Promise<void>((resolve) => {
-          const img = new Image();
-          img.referrerPolicy = 'no-referrer';
-          img.decoding = 'async';
-          img.onload = () => {
-            if (typeof img.decode === 'function') {
-              img.decode().catch(() => {}).finally(resolve);
-            } else {
-              resolve();
-            }
-          };
-          img.onerror = () => resolve();
-          img.src = url;
-        });
+        const raw = targets[cursor++];
+        if (preloadedSet.current.has(raw)) continue;
+        preloadedSet.current.add(raw);
+        try {
+          const url = await resolveImageUrlAsync(raw);
+          if (cancelled || !url) continue;
+          await new Promise<void>((resolve) => {
+            const img = new Image();
+            img.referrerPolicy = 'no-referrer';
+            img.decoding = 'async';
+            img.onload = () => {
+              if (typeof img.decode === 'function') {
+                img.decode().catch(() => {}).finally(resolve);
+              } else {
+                resolve();
+              }
+            };
+            img.onerror = () => resolve();
+            img.src = url;
+          });
+        } catch {
+          // Ignore transient preload error
+        }
       }
     };
     const runners = Array.from({ length: Math.min(maxConc, targets.length) }, () => worker());
@@ -918,7 +925,6 @@ export const MangaReader: React.FC<MangaReaderProps> = ({
                       const isBookmarked = bookmarkedIds.has(img.id);
                       const isCurrent = index === currentIndex;
                       const fmt = detectImageFormat(img.fileName);
-                      const resolvedUrl = resolveImageUrl(img.thumbUrl);
                       return (
                         <div
                           key={img.id}
@@ -947,8 +953,8 @@ export const MangaReader: React.FC<MangaReaderProps> = ({
                                 : ''
                           }`}
                         >
-                          <img
-                            src={resolvedUrl}
+                          <CloudImage
+                            rawSrc={img.thumbUrl}
                             alt={img.fileName}
                             referrerPolicy="no-referrer"
                             loading="lazy"
@@ -1027,7 +1033,6 @@ export const MangaReader: React.FC<MangaReaderProps> = ({
               const isLoaded = loadedIds.has(img.id);
               const isZoomed = zoomedId === img.id;
               const fmt = detectImageFormat(img.fileName);
-              const resolvedUrl = resolveImageUrl(img.imageUrl);
               const ratio = aspectMap[img.id] ?? (img.width && img.height ? img.width / img.height : 0.75);
               const isInVirtualWindow =
                 idx >= currentIndex - VIRTUAL_WINDOW_BEHIND &&
@@ -1084,8 +1089,8 @@ export const MangaReader: React.FC<MangaReaderProps> = ({
                             </span>
                           </div>
                         )}
-                        <img
-                          src={resolvedUrl}
+                        <CloudImage
+                          rawSrc={img.imageUrl}
                           alt={img.fileName}
                           referrerPolicy="no-referrer"
                           loading="eager"
@@ -1154,8 +1159,8 @@ export const MangaReader: React.FC<MangaReaderProps> = ({
                   <div className="flex items-center gap-4">
                     <div className="w-16 aspect-[3/4] rounded-xl overflow-hidden bg-[#2C2C2E] shrink-0">
                       {nextVolume.coverUrl ? (
-                        <img
-                          src={resolveImageUrl(nextVolume.coverUrl)}
+                        <CloudImage
+                          rawSrc={nextVolume.coverUrl}
                           alt={`${nextVolume.year} 卷封面`}
                           referrerPolicy="no-referrer"
                           loading="lazy"
@@ -1224,7 +1229,6 @@ export const MangaReader: React.FC<MangaReaderProps> = ({
             >
               {pagedItems.map((img) => {
                 const isZoomed = zoomedId === img.id;
-                const resolvedUrl = resolveImageUrl(img.imageUrl);
                 return (
                   <div
                     key={img.id}
@@ -1235,8 +1239,8 @@ export const MangaReader: React.FC<MangaReaderProps> = ({
                     onClick={(e) => handlePageTap(e, img)}
                     className="relative flex-1 max-h-[82dvh] flex items-center justify-center overflow-hidden rounded-xl select-none"
                   >
-                    <img
-                      src={resolvedUrl}
+                    <CloudImage
+                      rawSrc={img.imageUrl}
                       alt={img.fileName}
                       referrerPolicy="no-referrer"
                       decoding="async"
@@ -1696,8 +1700,8 @@ export const MangaReader: React.FC<MangaReaderProps> = ({
                           }`}
                         >
                           <div className="w-9 h-11 rounded-lg overflow-hidden bg-[#E5E5EA] dark:bg-[#3A3A3C] shrink-0">
-                            <img
-                              src={resolveImageUrl(d.thumbUrl)}
+                            <CloudImage
+                              rawSrc={d.thumbUrl}
                               alt={d.dateKey}
                               referrerPolicy="no-referrer"
                               loading="lazy"

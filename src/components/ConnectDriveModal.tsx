@@ -10,7 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import type { DriveAccount, DriveProvider, QrInitResponse } from '../types';
-import { connectDriveManual, initQrLogin, pollQrLogin } from '../services/api';
+import { connectDriveManual, initQrLogin, isNativeApp, pollQrLogin } from '../services/api';
 
 interface ConnectDriveModalProps {
   open: boolean;
@@ -174,7 +174,9 @@ export const ConnectDriveModal: React.FC<ConnectDriveModalProps> = ({
               添加云端网盘
             </h2>
             <p className="text-xs text-[#6E6E73] dark:text-[#98989D] mt-0.5">
-              零手机存储占用 · 凭据仅保留在内存会话中，不写入本地磁盘
+              {isNativeApp()
+                ? '手机端直连网盘（零 NAS/服务器）· 凭证仅存本机沙盒，图片纯内存缓存'
+                : '零手机存储占用 · 凭据仅保留在内存会话中，不写入本地磁盘'}
             </p>
           </div>
           <button

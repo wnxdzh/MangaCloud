@@ -9,6 +9,8 @@ import { assertSafeOutboundUrl, CloudDriveHub, type UserSession } from './server
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 3000;
 const isProduction = process.env.NODE_ENV === 'production';
+const ALLOW_LAN_DRIVES = process.env.ALLOW_LAN_DRIVES === 'true';
+const PERSIST_DRIVES = process.env.PERSIST_DRIVES === 'true';
 
 const hub = new CloudDriveHub();
 
@@ -49,6 +51,31 @@ async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '1mb' }));
+
+  // Allow Capacitor iOS/Android WebViews & LAN PWAs to talk to this backend cleanly
+  app.use((req, res, next) => {
+    const origin = req.headers.origin;
+    res.setHeader('Access-Control-Allow-Origin', origin || '*');
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+    res.setHeader('Access-Control-Max-Age', '86400');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
+  app.get('/api/health', (_req, res) => {
+    res.json({
+      ok: true,
+      service: 'mangacloud',
+      allowLanDrives: ALLOW_LAN_DRIVES,
+      persistDrives: PERSIST_DRIVES,
+    });
+  });
 
   // 1. Initialize ephemeral in-memory session (returns opaque Bearer token)
   app.post('/api/session', (_req, res) => {
@@ -126,7 +153,9 @@ async function startServer() {
 
     if (baseUrl) {
       try {
-        await assertSafeOutboundUrl(baseUrl);
+        await assertSafeOutboundUrl(baseUrl, provider, {
+          allowLan: ALLOW_LAN_DRIVES && (provider === 'alist' || provider === 'webdav'),
+        });
       } catch (err) {
         res.status(400).json({ error: err instanceof Error ? err.message : '无效的服务器地址' });
         return;

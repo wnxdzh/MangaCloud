@@ -3,7 +3,7 @@ export default {
   appName: '漫境 MangaCloud',
   webDir: 'dist',
   server: {
-    androidScheme: 'https',
+    androidScheme: 'http',
     iosScheme: 'capacitor',
   },
   ios: {
@@ -12,7 +12,7 @@ export default {
     scrollEnabled: true,
   },
   android: {
-    allowMixedContent: false,
+    allowMixedContent: true,
     captureInput: true,
     webContentsDebuggingEnabled: false,
   },

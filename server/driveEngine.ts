@@ -1,6 +1,8 @@
 import crypto from 'crypto';
 import dns from 'dns/promises';
+import fs from 'fs';
 import net from 'net';
+import path from 'path';
 import QRCode from 'qrcode';
 import type {
   AuthorFolder,
@@ -13,8 +15,12 @@ import type {
 } from '../src/types';
 import { parseDatePrefix, sortMangaImages } from '../src/utils/dateSort';
 
+const ALLOW_LAN_DRIVES = process.env.ALLOW_LAN_DRIVES === 'true';
+const PERSIST_DRIVES = process.env.PERSIST_DRIVES === 'true';
+const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(process.cwd(), 'data'));
+
 // ---------------------------------------------------------------------------
-// 1. Security: SSRF & Hostname Guard
+// 1. Security: SSRF, LAN Guard & WebDAV/XML URL Helpers
 // ---------------------------------------------------------------------------
 
 const PROVIDER_HOST_ALLOWLIST: Record<string, RegExp[]> = {
@@ -25,15 +31,32 @@ const PROVIDER_HOST_ALLOWLIST: Record<string, RegExp[]> = {
   drive115: [/(^|\.)115\.com$/i, /(^|\.)115cdn\.net$/i],
 };
 
-function isPrivateIp(ip: string): boolean {
+function isForbiddenMetaOrLoopbackIp(ip: string): boolean {
+  if (net.isIPv4(ip)) {
+    const parts = ip.split('.').map(Number);
+    if (parts.length !== 4) return true;
+    const [a, b] = parts;
+    if (a === 127 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    return false;
+  }
+  if (net.isIPv6(ip)) {
+    const lower = ip.toLowerCase();
+    if (lower === '::1' || lower === '::' || lower.startsWith('fe80:')) return true;
+    if (lower.startsWith('::ffff:')) {
+      return isForbiddenMetaOrLoopbackIp(lower.replace('::ffff:', ''));
+    }
+    return false;
+  }
+  return true;
+}
+
+function isPrivateLanIp(ip: string): boolean {
   if (net.isIPv4(ip)) {
     const parts = ip.split('.').map(Number);
     if (parts.length !== 4) return true;
     const [a, b] = parts;
     if (a === 10) return true;
-    if (a === 127) return true;
-    if (a === 0) return true;
-    if (a === 169 && b === 254) return true;
     if (a === 172 && b >= 16 && b <= 31) return true;
     if (a === 192 && b === 168) return true;
     if (a === 100 && b >= 64 && b <= 127) return true;
@@ -41,17 +64,21 @@ function isPrivateIp(ip: string): boolean {
   }
   if (net.isIPv6(ip)) {
     const lower = ip.toLowerCase();
-    if (lower === '::1' || lower === '::') return true;
-    if (lower.startsWith('fe80:') || lower.startsWith('fc') || lower.startsWith('fd')) return true;
+    if (lower.startsWith('fc') || lower.startsWith('fd')) return true;
     if (lower.startsWith('::ffff:')) {
-      return isPrivateIp(lower.replace('::ffff:', ''));
+      return isPrivateLanIp(lower.replace('::ffff:', ''));
     }
     return false;
   }
   return true;
 }
 
-export async function assertSafeOutboundUrl(rawUrl: string, provider?: DriveProvider): Promise<URL> {
+export async function assertSafeOutboundUrl(
+  rawUrl: string,
+  provider?: DriveProvider,
+  options?: { allowLan?: boolean }
+): Promise<URL> {
+  const allowLan = Boolean(options?.allowLan);
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -67,10 +94,12 @@ export async function assertSafeOutboundUrl(rawUrl: string, provider?: DriveProv
   if (
     hostname === 'localhost' ||
     hostname.endsWith('.localhost') ||
-    hostname.endsWith('.local') ||
     hostname === 'metadata.google.internal'
   ) {
-    throw new Error('安全策略禁止访问本机或内网地址');
+    throw new Error('安全策略禁止访问本机或元数据地址');
+  }
+  if (hostname.endsWith('.local') && !allowLan) {
+    throw new Error('安全策略禁止访问局域网 mDNS 地址（自建 Docker 可开启 ALLOW_LAN_DRIVES=true）');
   }
 
   if (provider && PROVIDER_HOST_ALLOWLIST[provider]) {
@@ -80,26 +109,69 @@ export async function assertSafeOutboundUrl(rawUrl: string, provider?: DriveProv
     }
   }
 
-  if (net.isIP(hostname)) {
-    if (isPrivateIp(hostname)) {
-      throw new Error('安全策略禁止访问私有网段或环回 IP');
+  const checkIp = (ip: string, viaDns: boolean) => {
+    if (isForbiddenMetaOrLoopbackIp(ip)) {
+      throw new Error(viaDns ? '目标域名解析到了受保护的环回或元数据地址，已拦截' : '安全策略禁止访问环回或云元数据 IP');
     }
+    if (!allowLan && isPrivateLanIp(ip)) {
+      throw new Error(
+        viaDns
+          ? '目标域名解析到了内网地址，已拦截（自建 Docker 可开启 ALLOW_LAN_DRIVES=true）'
+          : '安全策略禁止访问私有网段 IP（自建 NAS Docker 可开启 ALLOW_LAN_DRIVES=true）'
+      );
+    }
+  };
+
+  if (net.isIP(hostname)) {
+    checkIp(hostname, false);
   } else {
     try {
       const lookup = await dns.lookup(hostname, { all: true });
       for (const record of lookup) {
-        if (isPrivateIp(record.address)) {
-          throw new Error('目标域名解析到了受保护的内网地址，已拦截');
-        }
+        checkIp(record.address, true);
       }
     } catch (err) {
-      if (err instanceof Error && err.message.includes('安全策略')) throw err;
-      if (err instanceof Error && err.message.includes('受保护')) throw err;
+      if (err instanceof Error && (err.message.includes('安全策略') || err.message.includes('已拦截'))) {
+        throw err;
+      }
       throw new Error('无法解析目标服务器域名');
     }
   }
 
   return parsed;
+}
+
+function decodeXmlEntities(text: string): string {
+  return text
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'");
+}
+
+function safeDecodeUriPath(rawPath: string): string {
+  try {
+    return decodeURIComponent(rawPath);
+  } catch {
+    return rawPath;
+  }
+}
+
+function buildWebdavTargetUrl(baseUrl: string, targetPath: string): string {
+  const parsedBase = new URL(baseUrl);
+  const basePath = parsedBase.pathname.replace(/\/+$/, '');
+  const cleanTarget = (targetPath.startsWith('/') ? targetPath : `/${targetPath}`).replace(/\/+$/, '');
+  let finalPath = cleanTarget || '/';
+  if (basePath && basePath !== '/' && finalPath !== basePath && !finalPath.startsWith(`${basePath}/`)) {
+    finalPath = `${basePath}${finalPath}`;
+  }
+  const encodedPath =
+    finalPath
+      .split('/')
+      .map((seg) => (seg ? encodeURIComponent(seg) : ''))
+      .join('/') || '/';
+  return `${parsedBase.origin}${encodedPath}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -441,8 +513,54 @@ export interface UserSession {
 // Supports all major static, animated, next-gen, and Apple native image formats
 const IMAGE_EXT_REGEX = /\.(jpe?g|png|webp|gif|apng|avif|heic|heif|jxl|bmp|tiff?|svg)$/i;
 
+interface PersistedDriveRecord {
+  account: DriveAccount;
+  cookie?: string;
+  accessToken?: string;
+  baseUrl?: string;
+  username?: string;
+  password?: string;
+  rootFolderId?: string;
+}
+
 export class CloudDriveHub {
   private sessions = new Map<string, UserSession>();
+  private persistedDrives = new Map<string, PersistedDriveRecord>();
+  private persistFilePath = path.join(DATA_DIR, 'drives.json');
+
+  constructor() {
+    if (PERSIST_DRIVES) {
+      this.loadPersistedDrives();
+    }
+  }
+
+  private loadPersistedDrives() {
+    try {
+      if (!fs.existsSync(this.persistFilePath)) return;
+      const raw = fs.readFileSync(this.persistFilePath, 'utf-8');
+      const items = JSON.parse(raw) as PersistedDriveRecord[];
+      if (Array.isArray(items)) {
+        for (const item of items) {
+          if (item?.account?.id) {
+            this.persistedDrives.set(item.account.id, item);
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('Warning: failed to read persisted drives:', err instanceof Error ? err.message : err);
+    }
+  }
+
+  private savePersistedDrives() {
+    if (!PERSIST_DRIVES) return;
+    try {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+      const payload = JSON.stringify(Array.from(this.persistedDrives.values()), null, 2);
+      fs.writeFileSync(this.persistFilePath, payload, { encoding: 'utf-8', mode: 0o600 });
+    } catch (err) {
+      console.warn('Warning: failed to write persisted drives:', err instanceof Error ? err.message : err);
+    }
+  }
 
   createSession(): { token: string; drives: DriveAccount[] } {
     const token = crypto.randomBytes(24).toString('hex');
@@ -459,11 +577,30 @@ export class CloudDriveHub {
     };
 
     const drives = new Map<string, StoredDriveCredentials>();
+    const initialAccounts: DriveAccount[] = [];
+
+    if (PERSIST_DRIVES) {
+      for (const rec of this.persistedDrives.values()) {
+        drives.set(rec.account.id, {
+          account: rec.account,
+          cookie: rec.cookie,
+          accessToken: rec.accessToken,
+          baseUrl: rec.baseUrl,
+          username: rec.username,
+          password: rec.password,
+          rootFolderId: rec.rootFolderId,
+          thumbUrlMap: new Map(),
+        });
+        initialAccounts.push(rec.account);
+      }
+    }
+
     drives.set(demoId, {
       account: demoAccount,
       demoAuthors: createInitialDemoAuthors(demoId),
       demoTrash: [],
     });
+    initialAccounts.push(demoAccount);
 
     const session: UserSession = {
       token,
@@ -480,7 +617,7 @@ export class CloudDriveHub {
       if (s.createdAt < cutoff) this.sessions.delete(k);
     }
 
-    return { token, drives: [demoAccount] };
+    return { token, drives: initialAccounts };
   }
 
   getSession(token: string | undefined): UserSession | null {
@@ -722,7 +859,7 @@ export class CloudDriveHub {
       connectedAt: new Date().toISOString(),
     };
 
-    session.drives.set(id, {
+    const record: StoredDriveCredentials = {
       account,
       cookie: opts.cookie?.trim(),
       accessToken: opts.accessToken?.trim(),
@@ -731,7 +868,26 @@ export class CloudDriveHub {
       password: opts.password,
       rootFolderId: opts.rootFolderId?.trim() || '0',
       thumbUrlMap: new Map(),
-    });
+    };
+    session.drives.set(id, record);
+
+    if (PERSIST_DRIVES) {
+      this.persistedDrives.set(id, {
+        account,
+        cookie: record.cookie,
+        accessToken: record.accessToken,
+        baseUrl: record.baseUrl,
+        username: record.username,
+        password: record.password,
+        rootFolderId: record.rootFolderId,
+      });
+      this.savePersistedDrives();
+      for (const s of this.sessions.values()) {
+        if (s !== session) {
+          s.drives.set(id, { ...record, thumbUrlMap: new Map() });
+        }
+      }
+    }
 
     return account;
   }
@@ -739,7 +895,15 @@ export class CloudDriveHub {
   removeDrive(session: UserSession, driveId: string): boolean {
     const entry = session.drives.get(driveId);
     if (!entry || entry.account.isDemo) return false;
-    return session.drives.delete(driveId);
+    const deleted = session.drives.delete(driveId);
+    if (PERSIST_DRIVES && this.persistedDrives.has(driveId)) {
+      this.persistedDrives.delete(driveId);
+      this.savePersistedDrives();
+      for (const s of this.sessions.values()) {
+        s.drives.delete(driveId);
+      }
+    }
+    return deleted;
   }
 
   private defaultProviderTitle(provider: DriveProvider): string {
@@ -1280,10 +1444,10 @@ export class CloudDriveHub {
   }
 
   // --- AList / OpenList Real Connector (Supports Quark, Baidu, Google Drive, Aliyun, 115) ---
-  private async alistListDir(session: UserSession, stored: StoredDriveCredentials, path: string) {
+  private async alistListDir(session: UserSession, stored: StoredDriveCredentials, targetPath: string) {
     if (!stored.baseUrl) throw new Error('缺少 AList 服务器地址');
     const url = `${stored.baseUrl}/api/fs/list`;
-    await assertSafeOutboundUrl(url);
+    await assertSafeOutboundUrl(url, 'alist', { allowLan: ALLOW_LAN_DRIVES });
 
     return session.engine.schedule(async () => {
       const resp = await fetch(url, {
@@ -1292,7 +1456,7 @@ export class CloudDriveHub {
           'Content-Type': 'application/json',
           ...(stored.accessToken ? { Authorization: stored.accessToken } : {}),
         },
-        body: JSON.stringify({ path, page: 1, per_page: 500, refresh: false }),
+        body: JSON.stringify({ path: targetPath, page: 1, per_page: 500, refresh: false }),
         signal: AbortSignal.timeout(12000),
       });
       if (!resp.ok) throw new Error(`AList 接口返回 HTTP ${resp.status}`);
@@ -1312,6 +1476,48 @@ export class CloudDriveHub {
     const authorDirs = rootItems.filter((i) => i.is_dir);
     const authors: AuthorFolder[] = [];
 
+    const mapAlistImages = (
+      dirPath: string,
+      authorId: string,
+      authorName: string,
+      yearLabel: string,
+      entries: Array<{ name: string; size: number; is_dir: boolean; thumb?: string }>
+    ) =>
+      sortMangaImages(
+        entries
+          .filter((f) => !f.is_dir && IMAGE_EXT_REGEX.test(f.name))
+          .map((f) => {
+            const fullPath = `${dirPath.replace(/\/$/, '')}/${f.name}`;
+            const parsed = parseDatePrefix(f.name, yearLabel);
+            const itemId = `${stored.account.id}_${Buffer.from(fullPath).toString('base64url')}`;
+            if (f.thumb && stored.thumbUrlMap && stored.thumbUrlMap.size < 5000) {
+              stored.thumbUrlMap.set(itemId, f.thumb);
+            }
+            const origUrl = `/api/proxy/image?driveId=${encodeURIComponent(stored.account.id)}&path=${encodeURIComponent(fullPath)}&variant=original`;
+            const thumbUrl = f.thumb
+              ? `/api/proxy/image?driveId=${encodeURIComponent(stored.account.id)}&path=${encodeURIComponent(fullPath)}&id=${encodeURIComponent(itemId)}&variant=thumb`
+              : origUrl;
+            return {
+              id: itemId,
+              driveId: stored.account.id,
+              provider: 'alist' as const,
+              authorId,
+              authorName,
+              year: yearLabel,
+              fileName: f.name,
+              fullPath,
+              datePrefix: parsed.dateLabel,
+              sortTimestamp: parsed.timestamp,
+              sizeBytes: f.size ?? 0,
+              width: 1200,
+              height: 1600,
+              imageUrl: origUrl,
+              thumbUrl,
+            };
+          }),
+        'date_desc'
+      );
+
     for (const authorDir of authorDirs.slice(0, 40)) {
       const authorPath = `${rootPath.replace(/\/$/, '')}/${authorDir.name}`;
       const subItems = await this.alistListDir(session, stored, authorPath);
@@ -1321,40 +1527,7 @@ export class CloudDriveHub {
       for (const yDir of yearDirs) {
         const yearPath = `${authorPath}/${yDir.name}`;
         const files = await this.alistListDir(session, stored, yearPath);
-        const images = sortMangaImages(
-          files
-            .filter((f) => !f.is_dir && IMAGE_EXT_REGEX.test(f.name))
-            .map((f) => {
-              const fullPath = `${yearPath}/${f.name}`;
-              const parsed = parseDatePrefix(f.name, yDir.name);
-              const itemId = `${stored.account.id}_${Buffer.from(fullPath).toString('base64url')}`;
-              if (f.thumb && stored.thumbUrlMap && stored.thumbUrlMap.size < 5000) {
-                stored.thumbUrlMap.set(itemId, f.thumb);
-              }
-              const origUrl = `/api/proxy/image?driveId=${encodeURIComponent(stored.account.id)}&path=${encodeURIComponent(fullPath)}&variant=original`;
-              const thumbUrl = f.thumb
-                ? `/api/proxy/image?driveId=${encodeURIComponent(stored.account.id)}&path=${encodeURIComponent(fullPath)}&id=${encodeURIComponent(itemId)}&variant=thumb`
-                : origUrl;
-              return {
-                id: itemId,
-                driveId: stored.account.id,
-                provider: 'alist' as const,
-                authorId: authorPath,
-                authorName: authorDir.name,
-                year: yDir.name,
-                fileName: f.name,
-                fullPath,
-                datePrefix: parsed.dateLabel,
-                sortTimestamp: parsed.timestamp,
-                sizeBytes: f.size ?? 0,
-                width: 1200,
-                height: 1600,
-                imageUrl: origUrl,
-                thumbUrl,
-              };
-            }),
-          'date_desc'
-        );
+        const images = mapAlistImages(yearPath, authorPath, authorDir.name, yDir.name, files);
         if (images.length > 0) {
           years.push({
             year: yDir.name,
@@ -1366,6 +1539,20 @@ export class CloudDriveHub {
             images,
           });
         }
+      }
+
+      // Support 2-level folder layout (Author / images) alongside 3-level (Author / Year / images)
+      const looseImages = mapAlistImages(authorPath, authorPath, authorDir.name, '精选合集', subItems);
+      if (looseImages.length > 0) {
+        years.push({
+          year: '精选合集',
+          path: authorPath,
+          folderId: `${authorPath}::__loose__`,
+          imageCount: looseImages.length,
+          latestDate: looseImages[0]?.datePrefix ?? null,
+          coverUrl: looseImages[0]?.thumbUrl ?? '',
+          images: looseImages,
+        });
       }
 
       years.sort((a, b) => b.year.localeCompare(a.year, 'zh-CN', { numeric: true }));
@@ -1391,13 +1578,9 @@ export class CloudDriveHub {
   // --- WebDAV Real Connector ---
   private async webdavPropfind(session: UserSession, stored: StoredDriveCredentials, relPath: string) {
     if (!stored.baseUrl) throw new Error('缺少 WebDAV 服务器地址');
-    const cleanRel = relPath.startsWith('/') ? relPath : `/${relPath}`;
-    const encodedPath = cleanRel
-      .split('/')
-      .map((seg) => encodeURIComponent(seg))
-      .join('/');
-    const url = `${stored.baseUrl}${encodedPath}`;
-    await assertSafeOutboundUrl(url);
+    const targetUrl = buildWebdavTargetUrl(stored.baseUrl, relPath);
+    const propfindUrl = targetUrl.endsWith('/') ? targetUrl : `${targetUrl}/`;
+    await assertSafeOutboundUrl(propfindUrl, 'webdav', { allowLan: ALLOW_LAN_DRIVES });
 
     const authHeader =
       stored.username || stored.password
@@ -1405,7 +1588,7 @@ export class CloudDriveHub {
         : undefined;
 
     return session.engine.schedule(async () => {
-      const resp = await fetch(url, {
+      const resp = await fetch(propfindUrl, {
         method: 'PROPFIND',
         headers: {
           Depth: '1',
@@ -1419,14 +1602,14 @@ export class CloudDriveHub {
       const xml = await resp.text();
       const entries: Array<{ name: string; href: string; isDir: boolean; size: number }> = [];
       const responseBlocks = xml.match(/<(?:\w+:)?response\b[\s\S]*?<\/(?:\w+:)?response>/gi) ?? [];
+      const baseClean = safeDecodeUriPath(new URL(propfindUrl).pathname).replace(/\/+$/, '');
       for (const block of responseBlocks) {
         const hrefMatch = block.match(/<(?:\w+:)?href>([\s\S]*?)<\/(?:\w+:)?href>/i);
         if (!hrefMatch) continue;
-        const rawHref = hrefMatch[1].trim();
+        const rawHref = decodeXmlEntities(hrefMatch[1].trim());
         const isDir = /<(?:\w+:)?collection\b/i.test(block) || rawHref.endsWith('/');
         const sizeMatch = block.match(/<(?:\w+:)?getcontentlength>(\d+)<\/(?:\w+:)?getcontentlength>/i);
-        const decodedPath = decodeURIComponent(rawHref.replace(/^https?:\/\/[^/]+/, '')).replace(/\/+$/, '');
-        const baseClean = decodeURIComponent(new URL(url).pathname).replace(/\/+$/, '');
+        const decodedPath = safeDecodeUriPath(rawHref.replace(/^https?:\/\/[^/]+/, '')).replace(/\/+$/, '');
         if (decodedPath === baseClean) continue;
         const name = decodedPath.split('/').filter(Boolean).pop() ?? '';
         if (!name) continue;
@@ -1447,6 +1630,39 @@ export class CloudDriveHub {
     const authorDirs = rootItems.filter((i) => i.isDir);
     const authors: AuthorFolder[] = [];
 
+    const mapWebdavImages = (
+      authorId: string,
+      authorName: string,
+      yearLabel: string,
+      entries: Array<{ name: string; href: string; isDir: boolean; size: number }>
+    ) =>
+      sortMangaImages(
+        entries
+          .filter((f) => !f.isDir && IMAGE_EXT_REGEX.test(f.name))
+          .map((f) => {
+            const parsed = parseDatePrefix(f.name, yearLabel);
+            const proxyUrl = `/api/proxy/image?driveId=${encodeURIComponent(stored.account.id)}&path=${encodeURIComponent(f.href)}`;
+            return {
+              id: `${stored.account.id}_${Buffer.from(f.href).toString('base64url')}`,
+              driveId: stored.account.id,
+              provider: 'webdav' as const,
+              authorId,
+              authorName,
+              year: yearLabel,
+              fileName: f.name,
+              fullPath: f.href,
+              datePrefix: parsed.dateLabel,
+              sortTimestamp: parsed.timestamp,
+              sizeBytes: f.size,
+              width: 1200,
+              height: 1600,
+              imageUrl: proxyUrl,
+              thumbUrl: proxyUrl,
+            };
+          }),
+        'date_desc'
+      );
+
     for (const authorDir of authorDirs.slice(0, 40)) {
       const subItems = await this.webdavPropfind(session, stored, authorDir.href);
       const yearDirs = subItems.filter((i) => i.isDir);
@@ -1454,32 +1670,7 @@ export class CloudDriveHub {
 
       for (const yDir of yearDirs) {
         const files = await this.webdavPropfind(session, stored, yDir.href);
-        const images = sortMangaImages(
-          files
-            .filter((f) => !f.isDir && IMAGE_EXT_REGEX.test(f.name))
-            .map((f) => {
-              const parsed = parseDatePrefix(f.name, yDir.name);
-              const proxyUrl = `/api/proxy/image?driveId=${encodeURIComponent(stored.account.id)}&path=${encodeURIComponent(f.href)}`;
-              return {
-                id: `${stored.account.id}_${Buffer.from(f.href).toString('base64url')}`,
-                driveId: stored.account.id,
-                provider: 'webdav' as const,
-                authorId: authorDir.href,
-                authorName: authorDir.name,
-                year: yDir.name,
-                fileName: f.name,
-                fullPath: f.href,
-                datePrefix: parsed.dateLabel,
-                sortTimestamp: parsed.timestamp,
-                sizeBytes: f.size,
-                width: 1200,
-                height: 1600,
-                imageUrl: proxyUrl,
-                thumbUrl: proxyUrl,
-              };
-            }),
-          'date_desc'
-        );
+        const images = mapWebdavImages(authorDir.href, authorDir.name, yDir.name, files);
         if (images.length > 0) {
           years.push({
             year: yDir.name,
@@ -1491,6 +1682,19 @@ export class CloudDriveHub {
             images,
           });
         }
+      }
+
+      const looseImages = mapWebdavImages(authorDir.href, authorDir.name, '精选合集', subItems);
+      if (looseImages.length > 0) {
+        years.push({
+          year: '精选合集',
+          path: authorDir.href,
+          folderId: `${authorDir.href}::__loose__`,
+          imageCount: looseImages.length,
+          latestDate: looseImages[0]?.datePrefix ?? null,
+          coverUrl: looseImages[0]?.thumbUrl ?? '',
+          images: looseImages,
+        });
       }
 
       years.sort((a, b) => b.year.localeCompare(a.year, 'zh-CN', { numeric: true }));
@@ -1602,7 +1806,7 @@ export class CloudDriveHub {
         grouped.set(dir, list);
       }
       const url = `${stored.baseUrl}/api/fs/remove`;
-      await assertSafeOutboundUrl(url);
+      await assertSafeOutboundUrl(url, 'alist', { allowLan: ALLOW_LAN_DRIVES });
       for (const [dir, names] of grouped.entries()) {
         await session.engine.schedule(async () => {
           const resp = await fetch(url, {
@@ -1626,12 +1830,8 @@ export class CloudDriveHub {
           ? `Basic ${Buffer.from(`${stored.username ?? ''}:${stored.password ?? ''}`).toString('base64')}`
           : undefined;
       for (const t of targets) {
-        const encoded = t.fullPath
-          .split('/')
-          .map((s) => encodeURIComponent(s))
-          .join('/');
-        const url = `${stored.baseUrl}${encoded}`;
-        await assertSafeOutboundUrl(url);
+        const url = buildWebdavTargetUrl(stored.baseUrl, t.fullPath);
+        await assertSafeOutboundUrl(url, 'webdav', { allowLan: ALLOW_LAN_DRIVES });
         await session.engine.schedule(async () => {
           const resp = await fetch(url, {
             method: 'DELETE',
@@ -1730,16 +1930,26 @@ export class CloudDriveHub {
 
     // Fast-path Channel 1: Lightweight upstream thumbnail (30–80KB) for covers & multi-image management grids
     if (requestedVariant === 'thumb' && params.id) {
-      const upstreamThumb = stored.thumbUrlMap?.get(params.id);
-      if (upstreamThumb) {
+      const rawThumb = stored.thumbUrlMap?.get(params.id);
+      if (rawThumb) {
         try {
+          const upstreamThumb =
+            stored.account.provider === 'alist' && stored.baseUrl && rawThumb.startsWith('/')
+              ? new URL(rawThumb, stored.baseUrl).toString()
+              : rawThumb;
+          const isSelfHosted =
+            stored.account.provider === 'alist' || stored.account.provider === 'webdav';
           const providerGuard =
             stored.account.provider === 'quark' ||
             stored.account.provider === 'baidu' ||
             stored.account.provider === 'gdrive'
               ? stored.account.provider
-              : undefined;
-          await assertSafeOutboundUrl(upstreamThumb, providerGuard);
+              : isSelfHosted
+                ? stored.account.provider
+                : undefined;
+          await assertSafeOutboundUrl(upstreamThumb, providerGuard, {
+            allowLan: ALLOW_LAN_DRIVES && isSelfHosted,
+          });
           const thumbHeaders: Record<string, string> = { ...headers };
           if (stored.account.provider === 'quark') {
             thumbHeaders.Referer = 'https://pan.quark.cn/';
@@ -1804,7 +2014,7 @@ export class CloudDriveHub {
       await assertSafeOutboundUrl(upstreamUrl, 'gdrive');
     } else if (stored.account.provider === 'alist' && stored.baseUrl && params.path) {
       const getUrl = `${stored.baseUrl}/api/fs/get`;
-      await assertSafeOutboundUrl(getUrl);
+      await assertSafeOutboundUrl(getUrl, 'alist', { allowLan: ALLOW_LAN_DRIVES });
       const meta = await session.engine.schedule(async () => {
         const r = await fetch(getUrl, {
           method: 'POST',
@@ -1817,19 +2027,16 @@ export class CloudDriveHub {
         });
         return (await r.json()) as { data?: { raw_url?: string } };
       });
-      upstreamUrl = meta.data?.raw_url ?? '';
-      if (!upstreamUrl) throw new Error('未能解析 AList 文件直链');
-      await assertSafeOutboundUrl(upstreamUrl);
+      const rawUrl = meta.data?.raw_url ?? '';
+      if (!rawUrl) throw new Error('未能解析 AList 文件直链');
+      upstreamUrl = rawUrl.startsWith('/') ? new URL(rawUrl, stored.baseUrl).toString() : rawUrl;
+      await assertSafeOutboundUrl(upstreamUrl, 'alist', { allowLan: ALLOW_LAN_DRIVES });
     } else if (stored.account.provider === 'webdav' && stored.baseUrl && params.path) {
-      const encoded = params.path
-        .split('/')
-        .map((s) => encodeURIComponent(s))
-        .join('/');
-      upstreamUrl = `${stored.baseUrl}${encoded}`;
+      upstreamUrl = buildWebdavTargetUrl(stored.baseUrl, params.path);
       if (stored.username || stored.password) {
         headers.Authorization = `Basic ${Buffer.from(`${stored.username ?? ''}:${stored.password ?? ''}`).toString('base64')}`;
       }
-      await assertSafeOutboundUrl(upstreamUrl);
+      await assertSafeOutboundUrl(upstreamUrl, 'webdav', { allowLan: ALLOW_LAN_DRIVES });
     } else {
       throw new Error('不支持的图片代理参数');
     }

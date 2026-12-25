@@ -20,6 +20,7 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  Server,
   Settings,
   ShieldCheck,
   SlidersHorizontal,
@@ -46,9 +47,13 @@ import {
   disconnectDrive,
   fetchDrives,
   fetchLibrary,
+  getBackendUrl,
   initSession,
+  isNativeApp,
   resolveImageUrl,
   restoreDemoImages,
+  setBackendUrl,
+  testBackendConnection,
   updateEngineProfile,
 } from './services/api';
 import { ConnectDriveModal } from './components/ConnectDriveModal';
@@ -63,6 +68,7 @@ const SETTINGS_STORAGE_KEY = 'mangacloud_reader_prefs_v2';
 const FAVORITES_STORAGE_KEY = 'mangacloud_fav_authors_v1';
 const BOOKMARKS_STORAGE_KEY = 'mangacloud_bookmarked_pages_v1';
 const HISTORY_STORAGE_KEY = 'mangacloud_reading_history_v1';
+const ACTIVE_DRIVE_STORAGE_KEY = 'mangacloud_active_drive_v1';
 
 const DEFAULT_SETTINGS: ReaderSettings = {
   theme: 'dark',
@@ -122,6 +128,9 @@ export default function App() {
   );
 
   const [sessionReady, setSessionReady] = useState(false);
+  const [backendInput, setBackendInput] = useState(() => getBackendUrl());
+  const [backendConnecting, setBackendConnecting] = useState(false);
+  const [backendStatusMsg, setBackendStatusMsg] = useState<string | null>(null);
   const [drives, setDrives] = useState<DriveAccount[]>([]);
   const [activeDriveId, setActiveDriveId] = useState<string>('');
   const [authors, setAuthors] = useState<AuthorFolder[]>([]);
@@ -224,6 +233,38 @@ export default function App() {
     });
   }, []);
 
+  const pickPreferredDriveId = useCallback((list: DriveAccount[]): string => {
+    if (list.length === 0) return '';
+    try {
+      const savedId = localStorage.getItem(ACTIVE_DRIVE_STORAGE_KEY);
+      if (savedId && list.some((d) => d.id === savedId)) {
+        return savedId;
+      }
+    } catch {
+      // Ignore
+    }
+    const firstReal = list.find((d) => !d.isDemo);
+    return (firstReal ?? list[0]).id;
+  }, []);
+
+  useEffect(() => {
+    if (!activeDriveId) return;
+    try {
+      localStorage.setItem(ACTIVE_DRIVE_STORAGE_KEY, activeDriveId);
+    } catch {
+      // Ignore
+    }
+  }, [activeDriveId]);
+
+  const connectToSession = useCallback(async () => {
+    setSessionReady(false);
+    setLibraryError(null);
+    const { drives: initialDrives } = await initSession();
+    setDrives(initialDrives);
+    setActiveDriveId(pickPreferredDriveId(initialDrives));
+    setSessionReady(true);
+  }, [pickPreferredDriveId]);
+
   // Boot ephemeral session
   useEffect(() => {
     let mounted = true;
@@ -231,7 +272,7 @@ export default function App() {
       .then(({ drives: initialDrives }) => {
         if (!mounted) return;
         setDrives(initialDrives);
-        if (initialDrives[0]) setActiveDriveId(initialDrives[0].id);
+        setActiveDriveId(pickPreferredDriveId(initialDrives));
         setSessionReady(true);
       })
       .catch((err) => {
@@ -241,7 +282,93 @@ export default function App() {
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [pickPreferredDriveId]);
+
+  const handleSaveBackendUrl = useCallback(
+    async (e?: React.FormEvent, overrideRaw?: string) => {
+      e?.preventDefault();
+      const targetRaw = overrideRaw !== undefined ? overrideRaw : backendInput;
+      setBackendConnecting(true);
+      setBackendStatusMsg(null);
+      try {
+        const check = await testBackendConnection(targetRaw);
+        if (!check.ok) {
+          setBackendStatusMsg(check.error || '服务端连接失败');
+          return;
+        }
+        const saved = setBackendUrl(targetRaw);
+        setBackendInput(saved);
+        await connectToSession();
+        const modeText = check.allowLanDrives ? '已启用局域网 AList/WebDAV 挂载' : '标准云盘模式';
+        setBackendStatusMsg(`连接成功 · ${modeText}`);
+        showToast('已连接漫境 NAS 服务端');
+      } catch (err) {
+        setBackendStatusMsg(err instanceof Error ? err.message : '服务端连接失败');
+      } finally {
+        setBackendConnecting(false);
+      }
+    },
+    [backendInput, connectToSession, showToast]
+  );
+
+  const renderBackendServerCard = () => (
+    <section className="rounded-3xl bg-white dark:bg-[#1C1C1E] p-5 border border-black/6 dark:border-white/8 space-y-3.5">
+      <div className="flex items-start justify-between gap-3">
+        <div className="flex items-center gap-2.5">
+          <Server className="w-4 h-4 text-[#007AFF] shrink-0" />
+          <div>
+            <h2 className="text-base font-semibold">漫境 NAS 服务端地址</h2>
+            <p className="text-xs text-[#6E6E73] dark:text-[#98989D] mt-0.5">
+              {isNativeApp()
+                ? 'iOS IPA / Android APK 需填写 NAS Docker 后端地址；同域网页访问可留空。'
+                : '自建 Docker 部署时，手机端 App 可填写此服务端地址，网页端留空即可。'}
+            </p>
+          </div>
+        </div>
+        {sessionReady && (
+          <span className="px-2.5 py-1 rounded-full text-[11px] font-medium bg-[#34C759]/12 text-[#34C759] shrink-0">
+            已连接
+          </span>
+        )}
+      </div>
+
+      <form onSubmit={(e) => void handleSaveBackendUrl(e)} className="flex flex-col sm:flex-row gap-2.5">
+        <input
+          type="text"
+          inputMode="url"
+          autoCapitalize="none"
+          autoCorrect="off"
+          value={backendInput}
+          onChange={(e) => setBackendInput(e.target.value)}
+          placeholder="http://192.168.1.100:5030"
+          className="flex-1 min-h-[42px] px-3.5 rounded-2xl bg-[#F5F5F7] dark:bg-[#2C2C2E] text-sm font-mono border border-black/8 dark:border-white/10 focus:border-[#007AFF] focus:outline-none"
+        />
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="submit"
+            disabled={backendConnecting}
+            className="flex-1 sm:flex-none min-h-[42px] px-4 rounded-2xl bg-[#007AFF] text-white text-xs sm:text-sm font-medium hover:bg-[#0066D6] disabled:opacity-60 whitespace-nowrap"
+          >
+            {backendConnecting ? '连接中…' : '测试并连接'}
+          </button>
+          {backendInput && !isNativeApp() && (
+            <button
+              type="button"
+              disabled={backendConnecting}
+              onClick={() => void handleSaveBackendUrl(undefined, '')}
+              className="min-h-[42px] px-3.5 rounded-2xl bg-[#F2F2F7] dark:bg-[#2C2C2E] text-xs font-medium text-[#6E6E73] dark:text-[#AEAEB2] whitespace-nowrap"
+            >
+              用当前域名
+            </button>
+          )}
+        </div>
+      </form>
+
+      {backendStatusMsg && (
+        <p className="text-xs text-[#6E6E73] dark:text-[#AEAEB2] leading-relaxed">{backendStatusMsg}</p>
+      )}
+    </section>
+  );
 
   const refreshLibrary = useCallback(async (driveId: string) => {
     if (!driveId) return;
@@ -741,15 +868,26 @@ export default function App() {
                 )}
 
                 {libraryError && (
-                  <div className="rounded-2xl bg-[#FF3B30]/10 p-4 text-sm text-[#FF3B30] flex items-center justify-between gap-3">
-                    <span>{libraryError}</span>
-                    <button
-                      type="button"
-                      onClick={() => activeDriveId && void refreshLibrary(activeDriveId)}
-                      className="px-3 min-h-[36px] rounded-lg bg-[#FF3B30] text-white text-xs font-medium shrink-0"
-                    >
-                      重试
-                    </button>
+                  <div className="space-y-3">
+                    <div className="rounded-2xl bg-[#FF3B30]/10 p-4 text-sm text-[#FF3B30] flex items-center justify-between gap-3">
+                      <span>{libraryError}</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!sessionReady) {
+                            void connectToSession().catch((err) =>
+                              setLibraryError(err instanceof Error ? err.message : '服务初始化失败')
+                            );
+                          } else if (activeDriveId) {
+                            void refreshLibrary(activeDriveId);
+                          }
+                        }}
+                        className="px-3 min-h-[36px] rounded-lg bg-[#FF3B30] text-white text-xs font-medium shrink-0"
+                      >
+                        重试
+                      </button>
+                    </div>
+                    {(!sessionReady || isNativeApp()) && renderBackendServerCard()}
                   </div>
                 )}
 
@@ -1251,9 +1389,11 @@ export default function App() {
                 阅读体验与防风控引擎
               </h1>
               <p className="mt-1 text-sm text-[#6E6E73] dark:text-[#98989D]">
-                自由配置长按震动、翻页模式、防风控并发限速与服务端内存缓存。
+                自由配置 NAS 服务端连接、长按震动、翻页模式、防风控并发限速与服务端内存缓存。
               </p>
             </div>
+
+            {renderBackendServerCard()}
 
             <section className="rounded-3xl bg-white dark:bg-[#1C1C1E] p-5 border border-black/6 dark:border-white/8 space-y-4">
               <div className="flex items-center gap-2.5">

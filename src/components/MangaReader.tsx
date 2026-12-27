@@ -406,7 +406,7 @@ export const MangaReader: React.FC<MangaReaderProps> = ({
     };
   }, [sortedImages, viewMode, settings.readingMode]);
 
-  // Predictive Anti-Risk-Control Preloader
+  // Predictive Anti-Risk-Control Preloader (supports both Web Proxy & Native CapacitorHttp Blob Cache)
   useEffect(() => {
     if (sortedImages.length === 0) return;
     const lookAhead = Math.max(1, Math.min(6, settings.preloadAhead));
@@ -416,8 +416,8 @@ export const MangaReader: React.FC<MangaReaderProps> = ({
     for (let offset = 1; offset <= lookAhead; offset++) {
       const candidate = sortedImages[currentIndex + offset];
       if (!candidate) break;
-      const raw = candidate.imageUrl;
-      if (raw && !preloadedSet.current.has(raw)) targets.push(raw);
+      const rawUrl = candidate.imageUrl;
+      if (rawUrl && !preloadedSet.current.has(rawUrl)) targets.push(rawUrl);
     }
     if (targets.length === 0) return;
 
@@ -425,11 +425,11 @@ export const MangaReader: React.FC<MangaReaderProps> = ({
     let cursor = 0;
     const worker = async () => {
       while (!cancelled && cursor < targets.length) {
-        const raw = targets[cursor++];
-        if (preloadedSet.current.has(raw)) continue;
-        preloadedSet.current.add(raw);
+        const rawUrl = targets[cursor++];
+        if (preloadedSet.current.has(rawUrl)) continue;
+        preloadedSet.current.add(rawUrl);
         try {
-          const url = await resolveImageUrlAsync(raw);
+          const url = await resolveImageUrlAsync(rawUrl);
           if (cancelled || !url) continue;
           await new Promise<void>((resolve) => {
             const img = new Image();
@@ -954,9 +954,8 @@ export const MangaReader: React.FC<MangaReaderProps> = ({
                           }`}
                         >
                           <CloudImage
-                            rawSrc={img.thumbUrl}
+                            src={img.thumbUrl}
                             alt={img.fileName}
-                            referrerPolicy="no-referrer"
                             loading="lazy"
                             decoding="async"
                             className={`w-full h-full object-cover transition-opacity ${
@@ -1090,9 +1089,8 @@ export const MangaReader: React.FC<MangaReaderProps> = ({
                           </div>
                         )}
                         <CloudImage
-                          rawSrc={img.imageUrl}
+                          src={img.imageUrl}
                           alt={img.fileName}
-                          referrerPolicy="no-referrer"
                           loading="eager"
                           decoding="async"
                           draggable={false}
@@ -1160,9 +1158,8 @@ export const MangaReader: React.FC<MangaReaderProps> = ({
                     <div className="w-16 aspect-[3/4] rounded-xl overflow-hidden bg-[#2C2C2E] shrink-0">
                       {nextVolume.coverUrl ? (
                         <CloudImage
-                          rawSrc={nextVolume.coverUrl}
+                          src={nextVolume.coverUrl}
                           alt={`${nextVolume.year} 卷封面`}
-                          referrerPolicy="no-referrer"
                           loading="lazy"
                           className="w-full h-full object-cover"
                         />
@@ -1240,9 +1237,8 @@ export const MangaReader: React.FC<MangaReaderProps> = ({
                     className="relative flex-1 max-h-[82dvh] flex items-center justify-center overflow-hidden rounded-xl select-none"
                   >
                     <CloudImage
-                      rawSrc={img.imageUrl}
+                      src={img.imageUrl}
                       alt={img.fileName}
-                      referrerPolicy="no-referrer"
                       decoding="async"
                       draggable={false}
                       style={
@@ -1701,9 +1697,8 @@ export const MangaReader: React.FC<MangaReaderProps> = ({
                         >
                           <div className="w-9 h-11 rounded-lg overflow-hidden bg-[#E5E5EA] dark:bg-[#3A3A3C] shrink-0">
                             <CloudImage
-                              rawSrc={d.thumbUrl}
+                              src={d.thumbUrl}
                               alt={d.dateKey}
-                              referrerPolicy="no-referrer"
                               loading="lazy"
                               className="w-full h-full object-cover"
                             />

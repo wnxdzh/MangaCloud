@@ -25,7 +25,7 @@ export const MobileDeployPanel: React.FC = () => {
           iOS IPA · Android APK · 格式兼容
         </h1>
         <p className="mt-1.5 text-sm text-[#6E6E73] dark:text-[#98989D] max-w-2xl leading-relaxed">
-          代码同步到 GitHub 后，内置的两条 GitHub Actions 自动化流水线将同时为您云端编译可安装的 iOS 无签名 .ipa（支持 Taptic Engine 长按震动）与 Android .apk 安装包。
+          打包后的 iOS .ipa 与 Android .apk 内置原生网络直连引擎（CapacitorHttp），<strong>纯手机端独立运行，无需 NAS、无需电脑服务端</strong>，直接登录夸克、百度、Google Drive 并可视化选择任意漫画文件夹。
         </p>
       </div>
 
@@ -34,10 +34,10 @@ export const MobileDeployPanel: React.FC = () => {
         <div className="space-y-2.5">
           <div className="flex items-center gap-2.5">
             <Image className="w-4 h-4 text-[#007AFF]" />
-            <h2 className="text-base font-semibold">全格式原图与动图直出</h2>
+            <h2 className="text-base font-semibold">纯手机原生直连 · 全格式原图直出</h2>
           </div>
           <p className="text-sm text-[#6E6E73] dark:text-[#98989D] leading-relaxed">
-            服务端代理采用零重编码原流透传，完整保留画质与动图帧率，全面适配以下漫画与插画格式：
+            移动端安装后自动通过 iOS URLSession / Android OkHttp 直连各大网盘（自动跟随夸克 Cookie 续期与防盗链头），零重编码原流加载并支持：
           </p>
           <p className="text-xs font-mono text-[#1D1D1F] dark:text-[#E5E5EA] leading-relaxed pt-1">
             WEBP（静态与动图） · GIF（原帧动图） · JPG / JPEG · PNG · APNG · AVIF · HEIC / HEIF（苹果原图） · JXL · BMP · TIFF · SVG

@@ -6,6 +6,11 @@ export default {
     androidScheme: 'http',
     iosScheme: 'capacitor',
   },
+  plugins: {
+    CapacitorHttp: {
+      enabled: true,
+    },
+  },
   ios: {
     contentInset: 'automatic',
     allowsLinkPreview: false,

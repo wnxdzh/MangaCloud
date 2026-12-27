@@ -1,49 +1,50 @@
 import React, { useEffect, useState } from 'react';
-import { getSyncImageUrl, resolveImageUrlAsync } from '../services/api';
+import { resolveImageUrl, resolveImageUrlAsync } from '../services/api';
 
-type CloudImageProps = Omit<React.ImgHTMLAttributes<HTMLImageElement>, 'src'> & {
-  rawSrc?: string;
-};
+interface CloudImageProps extends Omit<React.ImgHTMLAttributes<HTMLImageElement>, 'src'> {
+  src: string;
+}
 
 /**
- * Renders both standard URLs (web / static assets) and `mcimg://` virtual URIs
- * (on-device CapacitorHttp -> RAM-cached blob URLs with zero phone disk writes).
+ * Seamless dual-runtime image component:
+ * - Web / Preview mode: renders direct authenticated `/api/proxy/image` URLs with zero overhead.
+ * - Native Phone (.ipa / .apk) mode: resolves `native-img://` URIs via CapacitorHttp LRU Blob cache.
  */
-export const CloudImage: React.FC<CloudImageProps> = ({ rawSrc = '', onError, ...rest }) => {
-  const [resolved, setResolved] = useState<string>(() => getSyncImageUrl(rawSrc) ?? '');
+export const CloudImage: React.FC<CloudImageProps> = ({ src, onError, ...rest }) => {
+  const [resolved, setResolved] = useState<string>(() => resolveImageUrl(src));
 
   useEffect(() => {
-    if (!rawSrc) {
+    if (!src) {
       setResolved('');
       return;
     }
-
-    const syncHit = getSyncImageUrl(rawSrc);
-    if (syncHit !== null) {
+    if (!src.startsWith('native-img://')) {
+      setResolved(resolveImageUrl(src));
+      return;
+    }
+    const syncHit = resolveImageUrl(src);
+    if (syncHit) {
       setResolved(syncHit);
       return;
     }
-
-    setResolved('');
-    let cancelled = false;
-    resolveImageUrlAsync(rawSrc)
-      .then((url) => {
-        if (!cancelled) setResolved(url);
+    let active = true;
+    resolveImageUrlAsync(src)
+      .then((blobUrl) => {
+        if (active) setResolved(blobUrl);
       })
-      .catch((err) => {
-        if (!cancelled && onError) {
-          onError(err as unknown as React.SyntheticEvent<HTMLImageElement, Event>);
+      .catch(() => {
+        if (active && onError) {
+          onError({} as React.SyntheticEvent<HTMLImageElement, Event>);
         }
       });
-
     return () => {
-      cancelled = true;
+      active = false;
     };
-  }, [rawSrc]);
+  }, [src, onError]);
 
   if (!resolved) {
-    return <div className={rest.className} aria-hidden={rest['aria-hidden']} />;
+    return null;
   }
 
-  return <img {...rest} src={resolved} onError={onError} />;
+  return <img src={resolved} referrerPolicy="no-referrer" onError={onError} {...rest} />;
 };

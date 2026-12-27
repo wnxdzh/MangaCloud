@@ -138,16 +138,16 @@ async function startServer() {
     }
 
     const name = typeof req.body?.name === 'string' ? req.body.name.slice(0, 40) : '';
-    const rootPath = typeof req.body?.rootPath === 'string' ? req.body.rootPath.slice(0, 200) : '/漫画';
+    const rootPath = typeof req.body?.rootPath === 'string' && req.body.rootPath.trim() ? req.body.rootPath.slice(0, 200) : '/';
     const cookie = typeof req.body?.cookie === 'string' ? req.body.cookie.slice(0, 8192) : undefined;
     const accessToken = typeof req.body?.accessToken === 'string' ? req.body.accessToken.slice(0, 2048) : undefined;
     const baseUrl = typeof req.body?.baseUrl === 'string' ? req.body.baseUrl.slice(0, 500) : undefined;
     const username = typeof req.body?.username === 'string' ? req.body.username.slice(0, 200) : undefined;
     const password = typeof req.body?.password === 'string' ? req.body.password.slice(0, 200) : undefined;
-    const rootFolderId = typeof req.body?.rootFolderId === 'string' ? req.body.rootFolderId.slice(0, 128) : undefined;
+    const rootFolderId = typeof req.body?.rootFolderId === 'string' ? req.body.rootFolderId.slice(0, 200) : undefined;
 
     if ((provider === 'alist' || provider === 'webdav') && !baseUrl) {
-      res.status(400).json({ error: '请填写服务器地址（例如 https://your-alist.example.com）' });
+      res.status(400).json({ error: '请填写服务器地址（例如 https://your-server.example.com）' });
       return;
     }
 
@@ -163,7 +163,7 @@ async function startServer() {
     }
 
     if (provider === 'quark' && !cookie) {
-      res.status(400).json({ error: '请填写夸克网盘 Cookie 或使用扫码登录' });
+      res.status(400).json({ error: '请填写夸克网盘完整 Cookie 或使用扫码登录' });
       return;
     }
     if (provider === 'baidu' && !cookie && !accessToken) {
@@ -171,7 +171,7 @@ async function startServer() {
       return;
     }
     if (provider === 'gdrive' && !accessToken) {
-      res.status(400).json({ error: '请填写 Google Drive Access Token，或填写 AList 地址桥接挂载' });
+      res.status(400).json({ error: '请填写 Google Drive Access Token' });
       return;
     }
 
@@ -201,7 +201,51 @@ async function startServer() {
       rootFolderId,
     });
 
-    res.json({ drive });
+    // Immediately verify real connectivity & list root folders for visual folder picking
+    try {
+      const rootBrowse = await hub.browseFolders(session, drive.id, {
+        folderId: drive.rootFolderId,
+        path: drive.rootPath,
+      });
+      res.json({ drive, rootBrowse });
+    } catch (err) {
+      hub.removeDrive(session, drive.id);
+      res.status(401).json({
+        error: err instanceof Error ? err.message : '网盘凭证验证失败，请检查 Cookie / Token 是否正确',
+      });
+    }
+  });
+
+  // 5b. Browse cloud folders visually for any connected drive
+  app.post('/api/drives/:driveId/browse', async (req, res) => {
+    const session = requireSession(req, res);
+    if (!session) return;
+    const folderId = typeof req.body?.folderId === 'string' ? req.body.folderId.slice(0, 200) : undefined;
+    const dirPath = typeof req.body?.path === 'string' ? req.body.path.slice(0, 400) : undefined;
+    try {
+      const result = await hub.browseFolders(session, req.params.driveId, {
+        folderId,
+        path: dirPath,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : '目录读取失败' });
+    }
+  });
+
+  // 5c. Update selected manga root directory for a connected drive
+  app.patch('/api/drives/:driveId/root', (req, res) => {
+    const session = requireSession(req, res);
+    if (!session) return;
+    const rootPath = typeof req.body?.rootPath === 'string' ? req.body.rootPath.slice(0, 400) : '/';
+    const rootFolderId =
+      typeof req.body?.rootFolderId === 'string' ? req.body.rootFolderId.slice(0, 200) : undefined;
+    try {
+      const drive = hub.updateDriveRoot(session, req.params.driveId, { rootPath, rootFolderId });
+      res.json({ drive });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : '根目录更新失败' });
+    }
   });
 
   // 6. Disconnect drive

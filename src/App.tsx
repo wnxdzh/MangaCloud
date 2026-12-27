@@ -9,6 +9,7 @@ import {
   Clock,
   Cloud,
   Folder,
+  FolderOpen,
   HardDrive,
   Heart,
   ImageOff,
@@ -41,19 +42,18 @@ import type {
 import { formatFileSize, sortMangaImages } from './utils/dateSort';
 import { detectImageFormat, triggerHapticImpact, triggerHapticSelection } from './utils/haptics';
 import {
-  clearAllLocalDriveCredentials,
   clearEngineCache,
   deleteCloudImages,
   disconnectDrive,
   fetchDrives,
   fetchLibrary,
   initSession,
-  isNativeApp,
   restoreDemoImages,
   updateEngineProfile,
 } from './services/api';
 import { CloudImage } from './components/CloudImage';
 import { ConnectDriveModal } from './components/ConnectDriveModal';
+import { FolderPickerModal } from './components/FolderPickerModal';
 import { MangaReader } from './components/MangaReader';
 import { MobileDeployPanel } from './components/MobileDeployPanel';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
@@ -65,7 +65,6 @@ const SETTINGS_STORAGE_KEY = 'mangacloud_reader_prefs_v2';
 const FAVORITES_STORAGE_KEY = 'mangacloud_fav_authors_v1';
 const BOOKMARKS_STORAGE_KEY = 'mangacloud_bookmarked_pages_v1';
 const HISTORY_STORAGE_KEY = 'mangacloud_reading_history_v1';
-const ACTIVE_DRIVE_STORAGE_KEY = 'mangacloud_active_drive_v1';
 
 const DEFAULT_SETTINGS: ReaderSettings = {
   theme: 'dark',
@@ -137,6 +136,7 @@ export default function App() {
   const [volumeLayout, setVolumeLayout] = useState<'grid' | 'list'>('grid');
   const [volumeSortDesc, setVolumeSortDesc] = useState(true);
   const [connectModalOpen, setConnectModalOpen] = useState(false);
+  const [folderPickerDrive, setFolderPickerDrive] = useState<DriveAccount | null>(null);
 
   // Active full-screen reader state (opens ONLY when tapping into a specific Volume)
   const [readerState, setReaderState] = useState<{
@@ -227,37 +227,14 @@ export default function App() {
     });
   }, []);
 
-  const pickPreferredDriveId = useCallback((list: DriveAccount[]): string => {
-    if (list.length === 0) return '';
-    try {
-      const savedId = localStorage.getItem(ACTIVE_DRIVE_STORAGE_KEY);
-      if (savedId && list.some((d) => d.id === savedId)) {
-        return savedId;
-      }
-    } catch {
-      // Ignore
-    }
-    const firstReal = list.find((d) => !d.isDemo);
-    return (firstReal ?? list[0]).id;
-  }, []);
-
-  useEffect(() => {
-    if (!activeDriveId) return;
-    try {
-      localStorage.setItem(ACTIVE_DRIVE_STORAGE_KEY, activeDriveId);
-    } catch {
-      // Ignore
-    }
-  }, [activeDriveId]);
-
-  // Boot ephemeral / native local session
+  // Boot ephemeral session
   useEffect(() => {
     let mounted = true;
     initSession()
       .then(({ drives: initialDrives }) => {
         if (!mounted) return;
         setDrives(initialDrives);
-        setActiveDriveId(pickPreferredDriveId(initialDrives));
+        if (initialDrives[0]) setActiveDriveId(initialDrives[0].id);
         setSessionReady(true);
       })
       .catch((err) => {
@@ -267,7 +244,7 @@ export default function App() {
     return () => {
       mounted = false;
     };
-  }, [pickPreferredDriveId]);
+  }, []);
 
   const refreshLibrary = useCallback(async (driveId: string) => {
     if (!driveId) return;
@@ -493,7 +470,20 @@ export default function App() {
     setTelemetry(updated.telemetry);
     setActiveDriveId(drive.id);
     setActiveTab('library');
-    showToast(`已连接「${drive.name}」`);
+    showToast(`已连接「${drive.name}」· 目录 ${drive.rootPath}`);
+  };
+
+  const handleDriveRootUpdated = async (updatedDrive: DriveAccount) => {
+    const updated = await fetchDrives();
+    setDrives(updated.drives);
+    setTelemetry(updated.telemetry);
+    setSelectedAuthorId(null);
+    if (activeDriveId === updatedDrive.id) {
+      await refreshLibrary(updatedDrive.id);
+    } else {
+      setActiveDriveId(updatedDrive.id);
+    }
+    showToast(`已切换漫画根目录：${updatedDrive.rootPath}`);
   };
 
   const handleDisconnectDrive = async (driveId: string) => {
@@ -589,12 +579,9 @@ export default function App() {
                 {!loadingLibrary && (resumeRecord || spotlightAuthor) && !searchQuery.trim() && (
                   <section className="relative overflow-hidden rounded-[28px] bg-[#1C1C1E] text-white border border-black/8 dark:border-white/10">
                     <CloudImage
-                      rawSrc={
-                        resumeRecord ? resumeRecord.coverUrl : spotlightAuthor!.coverUrl
-                      }
+                      src={resumeRecord ? resumeRecord.coverUrl : spotlightAuthor!.coverUrl}
                       alt=""
                       aria-hidden="true"
-                      referrerPolicy="no-referrer"
                       className="absolute inset-0 w-full h-full object-cover scale-110 blur-2xl opacity-45"
                     />
                     <div className="absolute inset-0 bg-gradient-to-r from-black/85 via-black/65 to-black/35" />
@@ -603,11 +590,8 @@ export default function App() {
                       <div className="flex items-center gap-4 sm:gap-6 min-w-0">
                         <div className="w-24 sm:w-32 aspect-[3/4] rounded-2xl overflow-hidden shadow-2xl ring-1 ring-white/15 shrink-0 bg-[#2C2C2E]">
                           <CloudImage
-                            rawSrc={
-                              resumeRecord ? resumeRecord.coverUrl : spotlightAuthor!.coverUrl
-                            }
+                            src={resumeRecord ? resumeRecord.coverUrl : spotlightAuthor!.coverUrl}
                             alt={resumeRecord ? resumeRecord.authorName : spotlightAuthor!.name}
-                            referrerPolicy="no-referrer"
                             className="w-full h-full object-cover"
                           />
                         </div>
@@ -731,6 +715,16 @@ export default function App() {
                         className="w-full min-h-[42px] pl-10 pr-3.5 rounded-2xl bg-white dark:bg-[#1C1C1E] text-sm placeholder:text-[#8E8E93] border border-black/6 dark:border-white/8 focus:border-[#007AFF] focus:outline-none"
                       />
                     </div>
+                    {activeDrive && !activeDrive.isDemo && (
+                      <button
+                        type="button"
+                        onClick={() => setFolderPickerDrive(activeDrive)}
+                        className="inline-flex items-center gap-1.5 min-h-[42px] px-3.5 rounded-2xl bg-white dark:bg-[#1C1C1E] border border-black/6 dark:border-white/8 hover:bg-black/5 dark:hover:bg-white/10 text-xs font-medium transition-colors shrink-0 whitespace-nowrap"
+                      >
+                        <FolderOpen className="w-4 h-4 text-[#007AFF]" />
+                        <span>切换目录</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => activeDriveId && void refreshLibrary(activeDriveId)}
@@ -809,9 +803,8 @@ export default function App() {
                           >
                             <div className="relative aspect-[3/4] bg-[#E5E5EA] dark:bg-[#2C2C2E] overflow-hidden">
                               <CloudImage
-                                rawSrc={img.thumbUrl}
+                                src={img.thumbUrl}
                                 alt={img.fileName}
-                                referrerPolicy="no-referrer"
                                 loading="lazy"
                                 className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-200"
                               />
@@ -851,8 +844,18 @@ export default function App() {
                     <p className="text-xs text-[#6E6E73] dark:text-[#98989D] mt-1.5">
                       {libraryFilter === 'favorites'
                         ? '点击作者卡片右上角心形图标即可加入收藏书架。'
-                        : '请确认网盘结构为「根目录 / 作者名 / 年份文件夹 / 图片」，或清空搜索词。'}
+                        : '当前目录下未扫描到漫画图片，可点击下方按钮重新选择网盘中的漫画文件夹。'}
                     </p>
+                    {libraryFilter !== 'favorites' && activeDrive && !activeDrive.isDemo && (
+                      <button
+                        type="button"
+                        onClick={() => setFolderPickerDrive(activeDrive)}
+                        className="mt-4 inline-flex items-center gap-1.5 min-h-[42px] px-5 rounded-xl bg-[#007AFF] text-white text-xs font-semibold hover:bg-[#0066D6]"
+                      >
+                        <FolderOpen className="w-4 h-4" />
+                        <span>选择其他漫画目录</span>
+                      </button>
+                    )}
                   </div>
                 ) : (
                   <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4 sm:gap-5">
@@ -871,9 +874,8 @@ export default function App() {
                             <div className="relative aspect-[3/4] rounded-2xl overflow-hidden bg-[#E5E5EA] dark:bg-[#2C2C2E]">
                               {author.coverUrl ? (
                                 <CloudImage
-                                  rawSrc={author.coverUrl}
+                                  src={author.coverUrl}
                                   alt={author.name}
-                                  referrerPolicy="no-referrer"
                                   loading="lazy"
                                   className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
                                 />
@@ -947,10 +949,9 @@ export default function App() {
                 {/* Apple Books-Style Blurred Author Header */}
                 <section className="relative overflow-hidden rounded-[28px] bg-[#1C1C1E] text-white border border-black/8 dark:border-white/10">
                   <CloudImage
-                    rawSrc={selectedAuthor.coverUrl}
+                    src={selectedAuthor.coverUrl}
                     alt=""
                     aria-hidden="true"
-                    referrerPolicy="no-referrer"
                     className="absolute inset-0 w-full h-full object-cover scale-110 blur-2xl opacity-45"
                   />
                   <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/60 to-black/35" />
@@ -959,9 +960,8 @@ export default function App() {
                     <div className="flex items-center gap-4 sm:gap-5 min-w-0">
                       <div className="w-22 sm:w-28 aspect-[3/4] rounded-2xl overflow-hidden shadow-2xl ring-1 ring-white/15 shrink-0 bg-[#2C2C2E]">
                         <CloudImage
-                          rawSrc={selectedAuthor.coverUrl}
+                          src={selectedAuthor.coverUrl}
                           alt={selectedAuthor.name}
-                          referrerPolicy="no-referrer"
                           className="w-full h-full object-cover"
                         />
                       </div>
@@ -1080,9 +1080,8 @@ export default function App() {
                           <div className="relative aspect-[3/4] rounded-2xl overflow-hidden bg-[#E5E5EA] dark:bg-[#2C2C2E] shadow-sm">
                             {vol.coverUrl ? (
                               <CloudImage
-                                rawSrc={vol.coverUrl}
+                                src={vol.coverUrl}
                                 alt={`${vol.year} 卷封面`}
-                                referrerPolicy="no-referrer"
                                 loading="lazy"
                                 className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.04]"
                               />
@@ -1136,9 +1135,8 @@ export default function App() {
                           <div className="w-12 aspect-[3/4] rounded-xl overflow-hidden bg-[#E5E5EA] dark:bg-[#2C2C2E] shrink-0">
                             {vol.coverUrl ? (
                               <CloudImage
-                                rawSrc={vol.coverUrl}
+                                src={vol.coverUrl}
                                 alt={`${vol.year} 卷`}
-                                referrerPolicy="no-referrer"
                                 loading="lazy"
                                 className="w-full h-full object-cover"
                               />
@@ -1224,21 +1222,33 @@ export default function App() {
                       )}
                     </div>
 
-                    <div className="mt-4 pt-3.5 border-t border-black/6 dark:border-white/8 flex items-center justify-between gap-3">
+                    <div className="mt-4 pt-3.5 border-t border-black/6 dark:border-white/8 flex items-center justify-between gap-2">
                       <span className="text-xs font-mono text-[#8E8E93] truncate">
                         根目录：{drive.rootPath}
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setActiveDriveId(drive.id);
-                          setActiveTab('library');
-                        }}
-                        className="inline-flex items-center gap-1 min-h-[38px] px-3.5 rounded-xl bg-[#F2F2F7] dark:bg-[#2C2C2E] text-xs font-medium whitespace-nowrap shrink-0"
-                      >
-                        <span>{isActive ? '进入书库' : '切换至此网盘'}</span>
-                        <ChevronRight className="w-3.5 h-3.5" />
-                      </button>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {!drive.isDemo && (
+                          <button
+                            type="button"
+                            onClick={() => setFolderPickerDrive(drive)}
+                            className="inline-flex items-center gap-1 min-h-[38px] px-3 rounded-xl bg-[#007AFF]/10 text-[#007AFF] text-xs font-medium whitespace-nowrap"
+                          >
+                            <FolderOpen className="w-3.5 h-3.5" />
+                            <span>切换目录</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveDriveId(drive.id);
+                            setActiveTab('library');
+                          }}
+                          className="inline-flex items-center gap-1 min-h-[38px] px-3.5 rounded-xl bg-[#F2F2F7] dark:bg-[#2C2C2E] text-xs font-medium whitespace-nowrap"
+                        >
+                          <span>{isActive ? '进入书库' : '切换至此网盘'}</span>
+                          <ChevronRight className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     </div>
                   </div>
                 );
@@ -1277,9 +1287,7 @@ export default function App() {
                 阅读体验与防风控引擎
               </h1>
               <p className="mt-1 text-sm text-[#6E6E73] dark:text-[#98989D]">
-                {isNativeApp()
-                  ? '纯手机直连模式（零 NAS/服务器依赖）· 自由配置震动、翻页与防风控限速。'
-                  : '自由配置长按震动、翻页模式、防风控并发限速与内存缓存。'}
+                自由配置长按震动、翻页模式、防风控并发限速与服务端内存缓存。
               </p>
             </div>
 
@@ -1417,14 +1425,11 @@ export default function App() {
                 <div className="flex items-center justify-between gap-4 pt-3 border-t border-black/6 dark:border-white/8">
                   <div>
                     <div className="text-sm font-medium">
-                      {isNativeApp()
-                        ? '本机内存图片流缓存 + 11 页虚拟内存窗口'
-                        : '双通道缩略图代理 + 11 页 iOS 虚拟内存窗口'}
+                      双通道缩略图代理 + 11 页 iOS 虚拟内存窗口
                     </div>
                     <div className="text-xs font-mono tabular-nums text-[#6E6E73] dark:text-[#98989D] mt-0.5">
-                      内存缓存 {telemetry?.cacheEntries ?? 0} 张 ·{' '}
-                      {formatFileSize(telemetry?.cacheBytesUsed ?? 0)} /{' '}
-                      {formatFileSize(telemetry?.cacheMaxBytes ?? 64 * 1024 * 1024)} · 零手机存储
+                      服务端缓存 {telemetry?.cacheEntries ?? 0} 张 ·{' '}
+                      {formatFileSize(telemetry?.cacheBytesUsed ?? 0)} / 64 MB · 零手机存储
                     </div>
                   </div>
                   <button
@@ -1432,45 +1437,19 @@ export default function App() {
                     onClick={async () => {
                       const res = await clearEngineCache();
                       setTelemetry(res.telemetry);
-                      showToast('已释放内存图片缓存');
+                      showToast('已释放服务端内存图片缓存');
                     }}
                     className="min-h-[40px] px-3.5 rounded-xl bg-[#F2F2F7] dark:bg-[#2C2C2E] text-xs font-medium hover:opacity-90 whitespace-nowrap"
                   >
                     清空缓存
                   </button>
                 </div>
-
-                {isNativeApp() && drives.some((d) => !d.isDemo) && (
-                  <div className="flex items-center justify-between gap-4 pt-3 border-t border-black/6 dark:border-white/8">
-                    <div>
-                      <div className="text-sm font-medium">清除本机已保存的网盘凭证</div>
-                      <div className="text-xs text-[#6E6E73] dark:text-[#98989D] mt-0.5">
-                        一键注销当前手机中保存的所有网盘连接（保留内置演示库）
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const res = clearAllLocalDriveCredentials();
-                        setDrives(res.drives);
-                        setTelemetry(res.telemetry);
-                        if (res.drives[0]) setActiveDriveId(res.drives[0].id);
-                        showToast('已清除本机保存的网盘凭证');
-                      }}
-                      className="min-h-[40px] px-3.5 rounded-xl bg-[#FF3B30]/12 text-[#FF3B30] text-xs font-medium hover:bg-[#FF3B30]/20 whitespace-nowrap"
-                    >
-                      清除凭证
-                    </button>
-                  </div>
-                )}
               </div>
             </section>
 
-            {!isNativeApp() && (
-              <div className="sm:max-w-xs">
-                <PWAInstallButton />
-              </div>
-            )}
+            <div className="sm:max-w-xs">
+              <PWAInstallButton />
+            </div>
           </div>
         )}
 
@@ -1504,6 +1483,13 @@ export default function App() {
         open={connectModalOpen}
         onClose={() => setConnectModalOpen(false)}
         onConnected={(drive) => void handleDriveConnected(drive)}
+      />
+
+      <FolderPickerModal
+        open={Boolean(folderPickerDrive)}
+        drive={folderPickerDrive}
+        onClose={() => setFolderPickerDrive(null)}
+        onSelected={(updated) => void handleDriveRootUpdated(updated)}
       />
 
       {readerState && (

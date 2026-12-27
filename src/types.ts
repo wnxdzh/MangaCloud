@@ -14,9 +14,16 @@ export interface DriveAccount {
   name: string;
   accountLabel: string;
   rootPath: string;
+  rootFolderId?: string;
   connectedAt: string;
   isDemo?: boolean;
   quotaUsedLabel?: string;
+}
+
+export interface CloudFolderNode {
+  id: string;
+  name: string;
+  path: string;
 }
 
 export interface MangaImageItem {
